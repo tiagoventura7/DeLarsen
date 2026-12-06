@@ -1,0 +1,100 @@
+name: Build
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows-x64
+            os: windows-latest
+            cmake_extra: ""
+          - name: macOS-Universal
+            os: macos-14
+            cmake_extra: -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=10.13
+          - name: Linux-x64
+            os: ubuntu-22.04
+            cmake_extra: ""
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libjack-jackd2-dev libfreetype6-dev libfontconfig1-dev \
+            libx11-dev libxcomposite-dev libxcursor-dev libxext-dev libxinerama-dev libxrandr-dev \
+            libxrender-dev libgl1-mesa-dev ninja-build
+
+      - name: Configure
+        shell: bash
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release ${{ matrix.cmake_extra }}
+
+      - name: Build
+        shell: bash
+        run: cmake --build build --config Release --parallel 4
+
+      - name: Run DSP tests
+        shell: bash
+        run: |
+          exe=$(find build -type f \( -name DeLarsenTest -o -name DeLarsenTest.exe \) | head -1)
+          "$exe"
+
+      - name: Package
+        shell: bash
+        run: |
+          mkdir -p dist/DeLarsen-${{ matrix.name }}
+          art=build/DeLarsen_artefacts/Release
+          cp -R "$art/VST3/DeLarsen.vst3" dist/DeLarsen-${{ matrix.name }}/
+          if [ -d "$art/AU" ]; then cp -R "$art/AU/DeLarsen.component" dist/DeLarsen-${{ matrix.name }}/; fi
+          if [ -d "$art/LV2" ]; then cp -R "$art/LV2/DeLarsen.lv2" dist/DeLarsen-${{ matrix.name }}/; fi
+          if [ "$RUNNER_OS" == "macOS" ]; then
+            cp -R "$art/Standalone/DeLarsen.app" dist/DeLarsen-${{ matrix.name }}/
+          elif [ "$RUNNER_OS" == "Windows" ]; then
+            cp "$art/Standalone/DeLarsen.exe" dist/DeLarsen-${{ matrix.name }}/
+          else
+            cp "$art/Standalone/DeLarsen" dist/DeLarsen-${{ matrix.name }}/
+          fi
+          cp README.md dist/DeLarsen-${{ matrix.name }}/
+          cd dist
+          if [ "$RUNNER_OS" == "Windows" ]; then
+            7z a -tzip ../DeLarsen-${{ matrix.name }}.zip DeLarsen-${{ matrix.name }}
+          else
+            zip -qry ../DeLarsen-${{ matrix.name }}.zip DeLarsen-${{ matrix.name }}
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DeLarsen-${{ matrix.name }}
+          path: DeLarsen-${{ matrix.name }}.zip
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - uses: actions/checkout@v4
+        with:
+          path: src
+      - uses: softprops/action-gh-release@v2
+        with:
+          name: DeLarsen ${{ github.ref_name }}
+          body_path: src/docs/RELEASE_NOTES.md
+          files: artifacts/**/*.zip
+          prerelease: false

@@ -12,6 +12,20 @@ APVTS::ParameterLayout DeLarsenProcessor::createLayout()
                     juce::NormalisableRange<float> (0.0f, 100.0f, 0.1f), 70.0f, pct));
     p.push_back (std::make_unique<juce::AudioParameterFloat> (juce::ParameterID { "sensitivity", 1 }, "Sensitivity",
                     juce::NormalisableRange<float> (0.0f, 100.0f, 0.1f), 50.0f, pct));
+    {
+        juce::NormalisableRange<float> range (dl::FeedbackSuppressor::kMinWidthOct, dl::FeedbackSuppressor::kMaxWidthOct);
+        range.setSkewForCentre (0.1f);
+        auto attr = juce::AudioParameterFloatAttributes()
+            .withStringFromValueFunction ([] (float v, int) { return "1/" + juce::String (juce::roundToInt (1.0f / v)) + " oct"; })
+            .withValueFromStringFunction ([] (const juce::String& t)
+            {
+                auto txt = t.trim();
+                if (txt.startsWith ("1/")) return 1.0f / juce::jmax (1.0f, txt.substring (2).getFloatValue());
+                return txt.getFloatValue();
+            });
+        p.push_back (std::make_unique<juce::AudioParameterFloat> (juce::ParameterID { "width", 1 }, "Notch width",
+                        range, 0.1f, attr));
+    }
     p.push_back (std::make_unique<juce::AudioParameterFloat> (juce::ParameterID { "clean", 1 }, "Clean",
                     juce::NormalisableRange<float> (0.0f, 100.0f, 0.1f), 30.0f, pct));
     p.push_back (std::make_unique<juce::AudioParameterFloat> (juce::ParameterID { "dereverb", 1 }, "De-Reverb",
@@ -34,6 +48,7 @@ DeLarsenProcessor::DeLarsenProcessor()
 {
     pFeedback = apvts.getRawParameterValue ("feedback");
     pSens     = apvts.getRawParameterValue ("sensitivity");
+    pWidth    = apvts.getRawParameterValue ("width");
     pClean    = apvts.getRawParameterValue ("clean");
     pDerev    = apvts.getRawParameterValue ("dereverb");
     pOutput   = apvts.getRawParameterValue ("output");
@@ -133,7 +148,7 @@ void DeLarsenProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
     const float clean = bypass ? 0.0f : pClean->load() * 0.01f;
     const float derev = bypass ? 0.0f : pDerev->load() * 0.01f;
 
-    feedback.setParameters (fb, pSens->load() * 0.01f, pHold->load() > 0.5f);
+    feedback.setParameters (fb, pSens->load() * 0.01f, pHold->load() > 0.5f, pWidth->load());
     feedback.process (buffer, ! bypass);
 
     if (mode == 1)

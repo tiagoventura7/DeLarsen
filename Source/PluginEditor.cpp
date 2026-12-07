@@ -135,6 +135,68 @@ float SpectrumView::xForFreq (float f) const
     return (float) getWidth() * std::log (f / 20.0f) / std::log (1000.0f);
 }
 
+float SpectrumView::freqForX (float x) const
+{
+    return 20.0f * std::pow (1000.0f, juce::jlimit (0.0f, 1.0f, x / (float) juce::jmax (1, getWidth())));
+}
+
+int SpectrumView::notchAt (float x) const
+{
+    int best = -1;
+    float bestDist = 9.0f;   // pixels
+    for (int i = 0; i < dl::kMaxNotches; ++i)
+    {
+        const float f = proc.feedback.notchFreq[(size_t) i].load();
+        if (f <= 0.0f) continue;
+        const float d = std::abs (xForFreq (f) - x);
+        if (d < bestDist) { bestDist = d; best = i; }
+    }
+    return best;
+}
+
+void SpectrumView::mouseMove (const juce::MouseEvent& e)
+{
+    const int i = notchAt ((float) e.x);
+    if (i != hoverIndex) { hoverIndex = i; repaint(); }
+    setMouseCursor (i >= 0 ? juce::MouseCursor::LeftRightResizeCursor : juce::MouseCursor::NormalCursor);
+}
+
+void SpectrumView::mouseExit (const juce::MouseEvent&)
+{
+    if (dragIndex < 0) { hoverIndex = -1; repaint(); }
+}
+
+void SpectrumView::mouseDown (const juce::MouseEvent& e)
+{
+    dragIndex = notchAt ((float) e.x);
+    if (dragIndex >= 0) dragFreq = proc.feedback.notchFreq[(size_t) dragIndex].load();
+}
+
+void SpectrumView::mouseDrag (const juce::MouseEvent& e)
+{
+    if (dragIndex < 0) return;
+    dragFreq = juce::jlimit (25.0f, 18000.0f, freqForX ((float) e.x));
+    proc.feedback.requestMove (dragIndex, dragFreq);
+    repaint();
+}
+
+void SpectrumView::mouseUp (const juce::MouseEvent&)
+{
+    dragIndex = -1;
+}
+
+void SpectrumView::mouseDoubleClick (const juce::MouseEvent& e)
+{
+    const int i = notchAt ((float) e.x);
+    if (i >= 0)
+    {
+        proc.feedback.requestRemove (i);
+        hoverIndex = -1; dragIndex = -1;
+        setMouseCursor (juce::MouseCursor::NormalCursor);
+        repaint();
+    }
+}
+
 float SpectrumView::yForDb (float db) const
 {
     constexpr float top = 0.0f, bottom = -96.0f;
@@ -184,27 +246,38 @@ void SpectrumView::paint (juce::Graphics& g)
     g.setColour (colours::teal.withAlpha (0.9f));
     g.strokePath (line, juce::PathStrokeType (1.4f));
 
-    // notches
+    // notches (shaded band = area covered by the notch, see "Width")
     int count = 0;
+    const float halfBw = std::pow (2.0f, proc.feedback.getWidthOctaves() * 0.5f);
     for (int i = 0; i < dl::kMaxNotches; ++i)
     {
-        const float f = proc.feedback.notchFreq[(size_t) i].load();
+        float f = proc.feedback.notchFreq[(size_t) i].load();
         if (f <= 0.0f) continue;
+        if (i == dragIndex) f = dragFreq;
         ++count;
+        const bool manual = proc.feedback.notchManual[(size_t) i].load();
+        const bool hot = (i == hoverIndex || i == dragIndex);
+        const auto col = manual ? juce::Colour (0xffffd23d) : colours::orange;
         const float depth = proc.feedback.notchDepth[(size_t) i].load();
         const float x = xForFreq (f);
+        const float xa = xForFreq (f / halfBw), xb = xForFreq (f * halfBw);
         const float y0 = yForDb (0.0f), y1 = yForDb (depth * 2.0f);
-        g.setColour (colours::orange.withAlpha (0.25f));
-        g.fillRect (juce::Rectangle<float> (x - 3.0f, y0, 6.0f, y1 - y0));
-        g.setColour (colours::orange);
-        g.drawLine (x, y0, x, y1, 2.0f);
+        g.setColour (col.withAlpha (hot ? 0.35f : 0.18f));
+        g.fillRect (juce::Rectangle<float> (juce::jmin (xa, x - 2.0f), y0, juce::jmax (4.0f, xb - xa), y1 - y0));
+        g.setColour (col);
+        g.drawLine (x, y0, x, y1, hot ? 3.0f : 2.0f);
         juce::Path tri;
         tri.addTriangle (x - 5.0f, y1, x + 5.0f, y1, x, y1 + 7.0f);
         g.fillPath (tri);
-        g.setFont (juce::FontOptions (10.5f));
-        const juce::String txt = f >= 1000.0f ? juce::String (f / 1000.0f, 2) + "k" : juce::String ((int) std::round (f));
-        g.drawText (txt, (int) x - 30, (int) y1 + 8, 60, 12, juce::Justification::centred);
+        g.setFont (juce::FontOptions (hot ? 12.5f : 10.5f, hot ? juce::Font::bold : juce::Font::plain));
+        juce::String txt = f >= 1000.0f ? juce::String (f / 1000.0f, 2) + "k" : juce::String ((int) std::round (f));
+        if (hot) txt << "  " << juce::String (depth, 1) << " dB";
+        g.drawText (txt, (int) x - 60, (int) y1 + 8, 120, 14, juce::Justification::centred);
     }
+
+    g.setColour (colours::dim.withAlpha (0.8f));
+    g.setFont (juce::FontOptions (11.0f));
+    g.drawText (hintText, getLocalBounds().reduced (12, 8).withTrimmedBottom (14), juce::Justification::bottomRight);
 
     g.setColour (colours::text.withAlpha (0.85f));
     g.setFont (juce::FontOptions (12.5f, juce::Font::bold));
@@ -216,6 +289,17 @@ void SpectrumView::paint (juce::Graphics& g)
 }
 
 //==============================================================================
+void Meter::set (float db, bool isReduction)
+{
+    if (! initialised || reduction != isReduction) { hold = db; holdFrames = 0; initialised = true; }
+    level = db; reduction = isReduction;
+    // numeric readout: peak value held for ~0.5 s so it can be read
+    const bool worse = reduction ? db < hold : db > hold;
+    if (worse || ++holdFrames > 15) { hold = db; holdFrames = 0; }
+    shown = hold;
+    repaint();
+}
+
 void Meter::paint (juce::Graphics& g)
 {
     auto r = getLocalBounds().toFloat();
@@ -224,24 +308,55 @@ void Meter::paint (juce::Graphics& g)
     g.setFont (juce::FontOptions (10.5f, juce::Font::bold));
     g.drawText (caption, cap, juce::Justification::centred);
 
-    r = r.reduced (4.0f, 2.0f);
+    // numeric value in dB
+    auto valueArea = r.removeFromTop (18.0f);
+    juce::String txt;
+    if (reduction)          txt = juce::String (shown, 1);
+    else if (shown <= -99.0f) txt = "-inf";
+    else                    txt = juce::String (shown, 1);
+    g.setColour (! reduction && shown > -0.5f ? colours::red : colours::text);
+    g.setFont (juce::FontOptions (11.5f, juce::Font::bold));
+    g.drawText (txt, valueArea, juce::Justification::centred);
+
+    // bar on the left, dB scale on the right
+    auto scaleArea = r.removeFromRight (18.0f);
+    r = r.reduced (2.0f, 2.0f);
+    scaleArea = scaleArea.withTrimmedTop (2.0f).withTrimmedBottom (2.0f);
     g.setColour (colours::panel);
     g.fillRoundedRectangle (r, 3.0f);
 
+    const float range = reduction ? 30.0f : 60.0f;
+    const auto yFor = [&] (float db)
+    {
+        return reduction ? r.getY() + r.getHeight() * juce::jlimit (0.0f, 1.0f, -db / range)
+                         : r.getBottom() - r.getHeight() * juce::jlimit (0.0f, 1.0f, (db + range) / range);
+    };
+
     if (reduction)
     {
-        const float frac = juce::jlimit (0.0f, 1.0f, -level / 30.0f);
         g.setColour (colours::violet);
-        g.fillRoundedRectangle (r.withHeight (r.getHeight() * frac), 3.0f);
+        g.fillRoundedRectangle (r.withBottom (yFor (level)), 3.0f);
     }
     else
     {
-        const float frac = juce::jlimit (0.0f, 1.0f, (level + 60.0f) / 60.0f);
-        auto bar = r.withTop (r.getBottom() - r.getHeight() * frac);
         g.setGradientFill (juce::ColourGradient (colours::red, r.getX(), r.getY(),
                                                  colours::green, r.getX(), r.getBottom(), false));
-        g.fillRoundedRectangle (bar, 3.0f);
+        g.fillRoundedRectangle (r.withTop (yFor (level)), 3.0f);
     }
+
+    g.setFont (juce::FontOptions (9.0f));
+    const float ticksIn[]  = { 0.0f, -6.0f, -12.0f, -24.0f, -36.0f, -48.0f, -60.0f };
+    const float ticksGr[]  = { 0.0f, -3.0f, -6.0f, -12.0f, -18.0f, -24.0f, -30.0f };
+    for (float t : (reduction ? ticksGr : ticksIn))
+    {
+        const float y = yFor (t);
+        g.setColour (colours::bg.withAlpha (0.6f));
+        g.drawHorizontalLine ((int) y, r.getX(), r.getRight());
+        g.setColour (colours::dim);
+        g.drawText (juce::String ((int) -std::abs (t)), juce::Rectangle<float> (scaleArea.getX(), y - 5.0f, scaleArea.getWidth(), 10.0f),
+                    juce::Justification::centredLeft);
+    }
+
     g.setColour (colours::panelEdge);
     g.drawRoundedRectangle (r, 3.0f, 1.0f);
 }
@@ -251,6 +366,7 @@ DeLarsenEditor::DeLarsenEditor (DeLarsenProcessor& p)
     : AudioProcessorEditor (&p), proc (p),
       feedbackKnob (p.apvts, "feedback",    colours::orange, " %"),
       sensKnob     (p.apvts, "sensitivity", colours::orange.withRotatedHue (0.05f), " %"),
+      widthKnob    (p.apvts, "width",       juce::Colour (0xffffd23d), ""),
       cleanKnob    (p.apvts, "clean",       colours::teal,   " %"),
       dereverbKnob (p.apvts, "dereverb",    colours::violet, " %"),
       outputKnob   (p.apvts, "output",      colours::text.darker (0.25f), " dB"),
@@ -260,7 +376,7 @@ DeLarsenEditor::DeLarsenEditor (DeLarsenProcessor& p)
 {
     setLookAndFeel (&lnf);
 
-    for (auto* k : { &feedbackKnob, &sensKnob, &cleanKnob, &dereverbKnob, &outputKnob })
+    for (auto* k : { &feedbackKnob, &sensKnob, &widthKnob, &cleanKnob, &dereverbKnob, &outputKnob })
         addAndMakeVisible (k);
     addAndMakeVisible (spectrum);
     for (auto* m : { &inMeter, &grMeter, &outMeter })
@@ -301,8 +417,8 @@ DeLarsenEditor::DeLarsenEditor (DeLarsenProcessor& p)
 
     applyLanguage();
     setResizable (true, true);
-    setResizeLimits (760, 500, 1600, 1000);
-    setSize (900, 560);
+    setResizeLimits (860, 520, 1700, 1050);
+    setSize (980, 580);
     startTimerHz (30);
 }
 
@@ -327,6 +443,7 @@ void DeLarsenEditor::applyLanguage()
     const int l = proc.getLanguage();
     feedbackKnob.setText (L::tr (l, "feedback"),    L::tr (l, "tipFeedback"));
     sensKnob.setText     (L::tr (l, "sensitivity"), L::tr (l, "tipSens"));
+    widthKnob.setText    (L::tr (l, "width"),       L::tr (l, "tipWidth"));
     cleanKnob.setText    (L::tr (l, "clean"),       L::tr (l, "tipClean"));
     dereverbKnob.setText (L::tr (l, "dereverb"),    L::tr (l, "tipDereverb"));
     outputKnob.setText   (L::tr (l, "output"),      L::tr (l, "tipOutput"));
@@ -342,6 +459,7 @@ void DeLarsenEditor::applyLanguage()
     qualityButton.setButtonText (L::tr (l, "modeQuality"));
     qualityButton.setTooltip (L::tr (l, "tipQuality"));
     spectrum.notchesLabel = L::tr (l, "notches");
+    spectrum.hintText = L::tr (l, "hint");
     inMeter.caption  = L::tr (l, "in");
     grMeter.caption  = L::tr (l, "gr");
     outMeter.caption = L::tr (l, "out");
@@ -405,9 +523,15 @@ void DeLarsenEditor::paint (juce::Graphics& g)
     g.drawText ("De", header.removeFromLeft (wDe), juce::Justification::centredLeft);
     g.setColour (colours::orange);
     g.drawText ("Larsen", header.removeFromLeft (wLa + 18), juce::Justification::centredLeft);
+    // tagline on the first line, author credit on the second
+    auto textArea = header.withTrimmedRight (320).withTrimmedLeft (6);
     g.setColour (colours::dim);
     g.setFont (juce::FontOptions (13.0f));
-    g.drawText (L::tr (proc.getLanguage(), "tagline"), header.withTrimmedRight (320), juce::Justification::centredLeft);
+    g.drawText (L::tr (proc.getLanguage(), "tagline"), textArea.removeFromTop (textArea.getHeight() / 2),
+                juce::Justification::bottomLeft);
+    g.setColour (colours::orange.interpolatedWith (colours::text, 0.5f));
+    g.setFont (juce::FontOptions (12.5f, juce::Font::italic));
+    g.drawText (L::tr (proc.getLanguage(), "createdBy"), textArea.withTrimmedTop (2), juce::Justification::topLeft);
 
     g.setColour (colours::panelEdge);
     g.drawHorizontalLine (64, 0.0f, (float) getWidth());
@@ -429,7 +553,7 @@ void DeLarsenEditor::resized()
     auto controls = r.removeFromBottom (34);
     r.removeFromBottom (10);
 
-    auto meters = r.removeFromRight (108);
+    auto meters = r.removeFromRight (150);
     r.removeFromRight (10);
     spectrum.setBounds (r);
     const int mw = meters.getWidth() / 3;
@@ -448,7 +572,7 @@ void DeLarsenEditor::resized()
     latencyLabel.setBounds (controls.removeFromRight (130));
     statusLabel.setBounds (controls);
 
-    const int kw = knobs.getWidth() / 5;
-    for (auto* k : { &feedbackKnob, &sensKnob, &cleanKnob, &dereverbKnob, &outputKnob })
+    const int kw = knobs.getWidth() / 6;
+    for (auto* k : { &feedbackKnob, &sensKnob, &widthKnob, &cleanKnob, &dereverbKnob, &outputKnob })
         k->setBounds (knobs.removeFromLeft (kw).reduced (6, 0));
 }

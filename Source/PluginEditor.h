@@ -45,22 +45,33 @@ class SpectrumView : public juce::Component
 public:
     explicit SpectrumView (DeLarsenProcessor& p) : proc (p) {}
     void paint (juce::Graphics&) override;
-    juce::String notchesLabel;
+    void mouseMove (const juce::MouseEvent&) override;
+    void mouseExit (const juce::MouseEvent&) override;
+    void mouseDown (const juce::MouseEvent&) override;
+    void mouseDrag (const juce::MouseEvent&) override;
+    void mouseUp (const juce::MouseEvent&) override;
+    void mouseDoubleClick (const juce::MouseEvent&) override;
+    juce::String notchesLabel, hintText;
 private:
     float xForFreq (float f) const;
+    float freqForX (float x) const;
     float yForDb (float db) const;
+    int   notchAt (float x) const;
     DeLarsenProcessor& proc;
+    int hoverIndex = -1, dragIndex = -1;
+    float dragFreq = 0.0f;
 };
 
 class Meter : public juce::Component
 {
 public:
-    void set (float db, bool isReduction) { level = db; reduction = isReduction; repaint(); }
+    void set (float db, bool isReduction);
     void paint (juce::Graphics&) override;
     juce::String caption;
 private:
-    float level = -100.0f;
-    bool reduction = false;
+    float level = -100.0f, shown = -100.0f, hold = -100.0f;
+    int holdFrames = 0;
+    bool reduction = false, initialised = false;
 };
 } // namespace dl::ui
 
@@ -87,7 +98,7 @@ private:
     juce::TextButton resetButton, liveButton, qualityButton;
     juce::Label statusLabel, latencyLabel;
 
-    dl::ui::Knob feedbackKnob, sensKnob, cleanKnob, dereverbKnob, outputKnob;
+    dl::ui::Knob feedbackKnob, sensKnob, widthKnob, cleanKnob, dereverbKnob, outputKnob;
     dl::ui::SpectrumView spectrum;
     dl::ui::Meter inMeter, grMeter, outMeter;
 

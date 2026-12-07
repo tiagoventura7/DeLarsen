@@ -15,12 +15,15 @@
 |---|---|
 | **Anti-Feedback** | Profundidade máxima dos filtros anti-feedback (0 = desligado, 100 % = até −36 dB). |
 | **Sensibilidade** | Rapidez da deteção. Alto = reage mais cedo; baixo = mais conservador com notas musicais. |
+| **Abrangência** | Largura de cada notch (1/40 a 1/3 de oitava) e área à sua volta onde uma nova deteção aprofunda esse notch em vez de criar outro. Reduza quando houver feedback perto de notches existentes. |
 | **Limpeza** | Reduz ruído de fundo e bleed de outras fontes (expansor adaptativo). |
 | **Dereverb** | Encurta a reverberação da sala. |
 | **Saída** | Ganho de saída (−24 a +12 dB). |
 | **Live · 0 ms / Qualidade** | *Live*: latência zero (filtros IIR + expansor de 8 bandas). *Qualidade*: limpeza espectral STFT, +1024 amostras (21,3 ms a 48 kHz). O anti-feedback é sempre de latência zero. |
 | **Fixar notches** | Mantém os notches colocados (ideal depois de "tocar a sala" no soundcheck). |
 | **Limpar notches** | Apaga todos os notches. |
+| **Rato no analisador** | Arraste um notch para o mover (fica amarelo = manual, nunca é libertado automaticamente); duplo clique para o remover. |
+| **Medidores** | Entrada, redução e saída com escala e valor em dB. |
 
 ### Como funciona
 1. Um analisador FFT (4096 pontos, 87 % de sobreposição) observa o sinal **depois** dos filtros.
@@ -49,7 +52,7 @@ macOS: os binários não estão assinados/notarizados. Se o macOS bloquear: `xat
 ## English
 
 ### Controls
-**Anti-Feedback** (max notch depth, 0 = off), **Sensitivity** (detection speed), **Clean** (noise/bleed reduction), **De-Reverb** (room tail reduction), **Output**, **Live · 0 ms / Quality** (zero-latency multiband vs. STFT spectral cleanup, +21 ms @ 48 kHz), **Hold notches**, **Clear notches**. The language selector is at the top right and is remembered between sessions.
+**Anti-Feedback** (max notch depth, 0 = off), **Sensitivity** (detection speed), **Width** (notch bandwidth, 1/40–1/3 octave, and the area in which a new detection deepens an existing notch — lower it when feedback appears close to existing notches), **Clean** (noise/bleed reduction), **De-Reverb** (room tail reduction), **Output**, **Live · 0 ms / Quality** (zero-latency multiband vs. STFT spectral cleanup, +21 ms @ 48 kHz), **Hold notches**, **Clear notches**. The language selector is at the top right and is remembered between sessions. In the analyser, **drag a notch** to move it (it turns yellow = manual, never auto-released) and **double-click** it to remove it. Meters show the level in dB.
 
 ### How it works
 FFT analysis of the post-filter signal finds narrow, dominant, persistent peaks that grow or ring steadily without harmonics, and places narrow dynamic notches (up to 24, −9 dB first, then −3 dB steps). Unused notches are released after 12 s; if the same frequency rings again the hold time is multiplied by 4.

@@ -67,6 +67,9 @@ public:
         for (auto& d : display)    d.store (-120.0f);
         for (auto& f : notchFreq)  f.store (0.0f);
         for (auto& g : notchDepth) g.store (0.0f);
+        for (auto& b : notchManual) b.store (false);
+        for (auto& m : moveRequest)   m.store (0.0f);
+        for (auto& r : removeRequest) r.store (false);
     }
 
     void prepare (double sampleRate, int numChannels)
@@ -92,15 +95,38 @@ public:
         for (auto& t : tracks) t = Track();
     }
 
-    /** strength 0..1 (0 = off), sensitivity 0..1, hold = never release notches */
-    void setParameters (float strength01, float sensitivity01, bool holdNotches) noexcept
+    /** strength 0..1 (0 = off), sensitivity 0..1, hold = never release notches,
+        widthOctaves = bandwidth covered by each notch (also the area inside which a
+        new detection deepens an existing notch instead of creating a new one) */
+    void setParameters (float strength01, float sensitivity01, bool holdNotches, float widthOctaves = 0.1f) noexcept
     {
         strength    = juce::jlimit (0.0f, 1.0f, strength01);
         sensitivity = juce::jlimit (0.0f, 1.0f, sensitivity01);
         hold        = holdNotches;
+        widthOct    = juce::jlimit (kMinWidthOct, kMaxWidthOct, widthOctaves);
+        // Q of a peaking filter for a bandwidth of N octaves
+        const double p = std::pow (2.0, (double) widthOct);
+        notchQ = std::sqrt (p) / (p - 1.0);
     }
 
+    float getWidthOctaves() const noexcept { return widthOct; }
+
     void requestReset() noexcept { resetRequested.store (true); }
+
+    /** GUI: move notch i to a new frequency (it becomes a manual notch that is never released) */
+    void requestMove (int i, float freq) noexcept
+    {
+        if (juce::isPositiveAndBelow (i, kMaxNotches)) moveRequest[(size_t) i].store (freq);
+    }
+
+    /** GUI: delete notch i */
+    void requestRemove (int i) noexcept
+    {
+        if (juce::isPositiveAndBelow (i, kMaxNotches)) removeRequest[(size_t) i].store (true);
+    }
+
+    static constexpr float kMinWidthOct = 1.0f / 40.0f;
+    static constexpr float kMaxWidthOct = 1.0f / 3.0f;
 
     /** Processes the buffer in place (notches) and analyses the result. */
     void process (juce::AudioBuffer<float>& buffer, bool applyFilters = true)
@@ -108,6 +134,7 @@ public:
         if (resetRequested.exchange (false))
             clearNotches();
         filtersOn = applyFilters;
+        applyGuiRequests();
 
         const int n  = buffer.getNumSamples();
         const int nc = juce::jmin (buffer.getNumChannels(), numCh);
@@ -165,6 +192,7 @@ public:
     std::array<std::atomic<float>, kDisplayPoints> display;   // dBFS, log-spaced 20 Hz..20 kHz
     std::array<std::atomic<float>, kMaxNotches> notchFreq;    // 0 = unused
     std::array<std::atomic<float>, kMaxNotches> notchDepth;   // dB (negative)
+    std::array<std::atomic<bool>,  kMaxNotches> notchManual;  // moved by the user
     std::atomic<float> lastEventFreq { 0.0f };
     std::atomic<int>   eventCounter  { 0 };
 
@@ -175,7 +203,6 @@ public:
 
 private:
     static constexpr int   kChunk = 32;
-    static constexpr float kQ     = 14.0f;     // ~1/10 octave
 
     struct Notch
     {
@@ -185,6 +212,8 @@ private:
         float  targetDb = 0.0f, currentDb = 0.0f, appliedDb = 100.0f;
         double lastHit = 0.0;
         double holdSec = 12.0;   // grows each time the same feedback comes back
+        double appliedQ = 0.0;
+        bool   manual = false;   // placed/moved by the user: never released
         PeakingBiquad filt;
     };
 
@@ -201,7 +230,33 @@ private:
     void clearNotches()
     {
         for (auto& nt : notches) { nt = Notch(); }
-        for (int i = 0; i < kMaxNotches; ++i) { notchFreq[(size_t) i].store (0.0f); notchDepth[(size_t) i].store (0.0f); }
+        for (int i = 0; i < kMaxNotches; ++i) { notchFreq[(size_t) i].store (0.0f); notchDepth[(size_t) i].store (0.0f); notchManual[(size_t) i].store (false); }
+    }
+
+    void applyGuiRequests() noexcept
+    {
+        const float maxD = maxDepthDb();
+        for (int i = 0; i < kMaxNotches; ++i)
+        {
+            auto& nt = notches[(size_t) i];
+            if (removeRequest[(size_t) i].exchange (false))
+            {
+                nt.active = false;
+                nt.manual = false;
+                nt.targetDb = 0.0f;           // fades out smoothly
+                moveRequest[(size_t) i].store (0.0f);
+                continue;
+            }
+            const float f = moveRequest[(size_t) i].exchange (0.0f);
+            if (f > 0.0f && (nt.active || nt.running))
+            {
+                nt.freq   = juce::jlimit (20.0, sr * 0.45, (double) f);
+                nt.active = true;
+                nt.manual = true;
+                if (nt.targetDb > -3.0f) nt.targetDb = std::max (maxD, -9.0f);
+                nt.lastHit = timeSec;
+            }
+        }
     }
 
     float maxDepthDb() const noexcept { return -(6.0f + 30.0f * strength); }
@@ -223,11 +278,13 @@ private:
             }
 
             nt.running = true;
-            if (std::abs (nt.currentDb - nt.appliedDb) > 0.02f || std::abs (nt.freq - nt.appliedFreq) > 0.01)
+            if (std::abs (nt.currentDb - nt.appliedDb) > 0.02f || std::abs (nt.freq - nt.appliedFreq) > 0.01
+                || std::abs (notchQ - nt.appliedQ) > 1.0e-4)
             {
-                nt.filt.setPeaking (sr, nt.freq, kQ, nt.currentDb);
+                nt.filt.setPeaking (sr, nt.freq, notchQ, nt.currentDb);
                 nt.appliedDb = nt.currentDb;
                 nt.appliedFreq = nt.freq;
+                nt.appliedQ = notchQ;
             }
         }
     }
@@ -258,6 +315,7 @@ private:
             const auto& nt = notches[(size_t) i];
             notchFreq [(size_t) i].store (nt.active || nt.running ? (float) nt.freq : 0.0f);
             notchDepth[(size_t) i].store (nt.currentDb);
+            notchManual[(size_t) i].store (nt.manual);
         }
     }
 
@@ -289,7 +347,7 @@ private:
             else
             {
                 nt.targetDb = std::max (nt.targetDb, maxD);
-                if (! hold && timeSec - nt.lastHit > nt.holdSec)
+                if (! hold && ! nt.manual && timeSec - nt.lastHit > nt.holdSec)
                     nt.targetDb = std::min (0.0f, nt.targetDb + (float) (kReleaseDbPerSec * dt));
             }
 
@@ -428,12 +486,23 @@ private:
     {
         const float  maxD  = maxDepthDb();
         const double binHz = sr / fftSize;
-        const double tolOct = std::max (1.0 / 16.0, std::log2 ((f + 1.5 * binHz) / f));
+        // Only a detection inside the area covered by an existing notch (half its
+        // bandwidth on each side) deepens that notch; anything outside it gets its
+        // own notch, even if other notches are close by.
+        const double tolOct = std::max ((double) widthOct * 0.5, std::log2 ((f + 1.0 * binHz) / f));
 
+        Notch* nearest = nullptr;
+        double nearestDist = 1.0e9;
         for (auto& nt : notches)
         {
             if (! nt.active && ! nt.running) continue;
-            if (std::abs (std::log2 (f / nt.freq)) < tolOct)
+            const double dist = std::abs (std::log2 (f / nt.freq));
+            if (dist < tolOct && dist < nearestDist) { nearest = &nt; nearestDist = dist; }
+        }
+
+        if (nearest != nullptr)
+        {
+            auto& nt = *nearest;
             {
                 // the same feedback returned while this notch was being released:
                 // the room needs it, so keep it longer next time
@@ -441,7 +510,8 @@ private:
                     nt.holdSec = std::min (nt.holdSec * 4.0, kMaxHoldSec);
                 nt.active   = true;
                 nt.targetDb = std::max (maxD, std::min (nt.targetDb, nt.currentDb) - 3.0f);
-                nt.freq     = 0.75 * nt.freq + 0.25 * f;
+                if (! nt.manual)
+                    nt.freq = 0.5 * nt.freq + 0.5 * f;   // re-centre on the measured peak
                 nt.lastHit  = timeSec;
                 announce (f);
                 return;
@@ -492,7 +562,10 @@ private:
     int ringPos = 0, hopCount = 0;
     double timeSec = 0.0;
 
-    float strength = 0.7f, sensitivity = 0.5f;
+    float strength = 0.7f, sensitivity = 0.5f, widthOct = 0.1f;
+    double notchQ = 14.0;
+    std::array<std::atomic<float>, kMaxNotches> moveRequest;
+    std::array<std::atomic<bool>,  kMaxNotches> removeRequest;
     bool  hold = false, filtersOn = true;
     std::atomic<bool> resetRequested { false };
 

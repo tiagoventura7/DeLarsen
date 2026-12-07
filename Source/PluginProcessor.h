@@ -57,6 +57,7 @@ private:
 
     std::atomic<float>* pFeedback = nullptr;
     std::atomic<float>* pSens     = nullptr;
+    std::atomic<float>* pWidth    = nullptr;
     std::atomic<float>* pClean    = nullptr;
     std::atomic<float>* pDerev    = nullptr;
     std::atomic<float>* pOutput   = nullptr;

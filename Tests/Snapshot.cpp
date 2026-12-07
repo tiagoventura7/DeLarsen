@@ -50,7 +50,7 @@ int main (int argc, char** argv)
         }
 
         std::unique_ptr<juce::AudioProcessorEditor> ed (proc.createEditorIfNeeded());
-        ed->setSize (900, 560);
+        ed->setSize (980, 580);
         for (int k = 0; k < 6; ++k)
         {
             juce::MessageManager::getInstance()->runDispatchLoopUntil (40);

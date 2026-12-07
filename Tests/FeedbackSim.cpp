@@ -51,15 +51,17 @@ static double rms (const std::vector<float>& v, size_t a, size_t b)
 static double db (double x) { return 20.0 * std::log10 (x + 1e-12); }
 
 //------------------------------------------------------------------------------
-static void feedbackLoop (bool usePlugin, int mode)
+static void feedbackLoop (bool usePlugin, int mode, bool closeModes = false, float width = 0.1f)
 {
     const int seconds = 40, total = (int) FS * seconds, D = 480;   // 10 ms PA->mic
-    dl::FeedbackSuppressor fb; fb.prepare (FS, 1); fb.setParameters (usePlugin ? 1.0f : 0.0f, 0.5f, false);
+    dl::FeedbackSuppressor fb; fb.prepare (FS, 1); fb.setParameters (usePlugin ? 1.0f : 0.0f, 0.5f, false, width);
     dl::LiveCleaner lc;       lc.prepare (FS, BS, 1);
     dl::SpectralCleaner sc;   sc.prepare (FS, 1);
 
     // room: two strong modes above unity loop gain + broadband reflection
-    Resonator m1 { 1250.0, 25.0, 1.35f }, m2 { 2730.0, 30.0, 1.2f }, m3 { 410.0, 20.0, 1.1f };
+    Resonator m1 { closeModes ? 1000.0 : 1250.0, 25.0, 1.35f },
+              m2 { closeModes ? 1075.0 : 2730.0, 30.0, closeModes ? 1.3f : 1.2f },
+              m3 { closeModes ?  930.0 :  410.0, 25.0, closeModes ? 1.3f : 1.1f };
     SpeechSource src;
     std::vector<float> out ((size_t) total, 0.0f), dry ((size_t) total, 0.0f);
     juce::AudioBuffer<float> buf (1, BS);
@@ -82,8 +84,11 @@ static void feedbackLoop (bool usePlugin, int mode)
         if (usePlugin)
         {
             fb.process (buf, true);
-            if (mode == 0) lc.process (buf, 0.3f, 0.15f);
-            else           sc.process (buf, 0.3f, 0.15f);
+            if (! closeModes)   // close-modes test isolates the anti-feedback stage
+            {
+                if (mode == 0) lc.process (buf, 0.3f, 0.15f);
+                else           sc.process (buf, 0.3f, 0.15f);
+            }
         }
         for (int i = 0; i < BS; ++i)
             out[(size_t) (start + i)] = 4.0f * std::tanh (buf.getSample (0, i) / 4.0f);   // amp clipping
@@ -93,6 +98,7 @@ static void feedbackLoop (bool usePlugin, int mode)
     std::printf ("  per-second output RMS: ");
     for (int sec = 0; sec < seconds; ++sec) std::printf ("%4.0f", db (rms (out, (size_t) (sec * FS), (size_t) ((sec + 1) * FS))));
     std::printf ("\n");
+    if (closeModes) std::printf ("  [close modes 930/1000/1075 Hz, width 1/%d oct]\n", juce::roundToInt (1.0f / width));
     std::printf ("  %-28s output RMS (15-20 s): %7.1f dBFS   dry speech: %6.1f dBFS   notches: %d\n",
                  usePlugin ? (mode == 0 ? "with DeLarsen (Live)" : "with DeLarsen (Quality)") : "without processing",
                  db (rms (out, a, b)), db (rms (dry, a, b)), fb.getActiveNotchCount());
@@ -186,6 +192,11 @@ int main()
     feedbackLoop (false, 0);
     feedbackLoop (true, 0);
     feedbackLoop (true, 1);
+    std::printf ("\n== 1b. Feedback at modes close to each other\n");
+    feedbackLoop (false, 0, true);
+    feedbackLoop (true, 0, true, 1.0f / 3.0f);
+    feedbackLoop (true, 0, true, 0.1f);
+    feedbackLoop (true, 0, true, 1.0f / 24.0f);
     std::printf ("\n== 2. False positives (no feedback loop, hold on)\n");
     falsePositives();
     std::printf ("\n== 3. Transparency\n");

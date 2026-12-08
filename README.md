@@ -24,6 +24,8 @@
 | **Limpar notches** | Apaga todos os notches. |
 | **Rato no analisador** | Arraste um notch para o mover (fica amarelo = manual, nunca é libertado automaticamente); duplo clique para o remover. |
 | **Medidores** | Entrada, redução e saída com escala e valor em dB. |
+| **Low Cut / High Cut** | Filtros passa-alto e passa-baixo (12 dB/oit), ativados nas caixas por cima do gráfico. No gráfico aparecem as bolas **LC** (azul, 100 Hz) e **HC** (rosa, 10 kHz) sobre a linha central: arrastar na horizontal muda a frequência, na vertical muda a curva (Q); duplo clique repõe. Os campos ao lado aceitam valores escritos (ex.: `120`, `8k`, Q `-3`); **0 = posição inicial** (Butterworth). Roda do rato ajusta. |
+| **Presets** | Lista com presets de fábrica e do utilizador. **Importar** copia um ficheiro `.dlpreset` para a pasta de presets e carrega-o; **Guardar** grava as definições atuais. Pasta: `Documentos/DeLarsen/Presets`. |
 
 ### Como funciona
 1. Um analisador FFT (4096 pontos, 87 % de sobreposição) observa o sinal **depois** dos filtros.
@@ -52,7 +54,7 @@ macOS: os binários não estão assinados/notarizados. Se o macOS bloquear: `xat
 ## English
 
 ### Controls
-**Anti-Feedback** (max notch depth, 0 = off), **Sensitivity** (detection speed), **Width** (notch bandwidth, 1/40–1/3 octave, and the area in which a new detection deepens an existing notch — lower it when feedback appears close to existing notches), **Clean** (noise/bleed reduction), **De-Reverb** (room tail reduction), **Output**, **Live · 0 ms / Quality** (zero-latency multiband vs. STFT spectral cleanup, +21 ms @ 48 kHz), **Hold notches**, **Clear notches**. The language selector is at the top right and is remembered between sessions. In the analyser, **drag a notch** to move it (it turns yellow = manual, never auto-released) and **double-click** it to remove it. Meters show the level in dB.
+**Anti-Feedback** (max notch depth, 0 = off), **Sensitivity** (detection speed), **Width** (notch bandwidth, 1/40–1/3 octave, and the area in which a new detection deepens an existing notch — lower it when feedback appears close to existing notches), **Clean** (noise/bleed reduction), **De-Reverb** (room tail reduction), **Output**, **Live · 0 ms / Quality** (zero-latency multiband vs. STFT spectral cleanup, +21 ms @ 48 kHz), **Hold notches**, **Clear notches**. The language selector is at the top right and is remembered between sessions. In the analyser, **drag a notch** to move it (it turns yellow = manual, never auto-released) and **double-click** it to remove it. Meters show the level in dB. **Low Cut / High Cut** (12 dB/oct): tick the boxes above the graph; drag the **LC**/**HC** balls sideways for frequency and up/down for the curve (Q, 0 = initial Butterworth position), double-click resets; the numeric fields next to each cut accept typed values (`120`, `8k`, `-3`). **Presets**: factory and user presets with **Import** and **Save** (`Documents/DeLarsen/Presets`, `.dlpreset` files).
 
 ### How it works
 FFT analysis of the post-filter signal finds narrow, dominant, persistent peaks that grow or ring steadily without harmonics, and places narrow dynamic notches (up to 24, −9 dB first, then −3 dB steps). Unused notches are released after 12 s; if the same frequency rings again the hold time is multiplied by 4.

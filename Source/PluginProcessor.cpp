@@ -1,5 +1,6 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include "Presets.h"
 
 using APVTS = juce::AudioProcessorValueTreeState;
 
@@ -33,6 +34,30 @@ APVTS::ParameterLayout DeLarsenProcessor::createLayout()
     p.push_back (std::make_unique<juce::AudioParameterFloat> (juce::ParameterID { "output", 1 }, "Output",
                     juce::NormalisableRange<float> (-24.0f, 12.0f, 0.1f), 0.0f,
                     juce::AudioParameterFloatAttributes().withLabel ("dB")));
+    // ---- Low Cut / High Cut
+    {
+        const auto hz = juce::AudioParameterFloatAttributes()
+            .withStringFromValueFunction ([] (float v, int) { return v >= 1000.0f ? juce::String (v / 1000.0f, 2) + " kHz" : juce::String (juce::roundToInt (v)) + " Hz"; })
+            .withValueFromStringFunction ([] (const juce::String& t)
+            {
+                const auto s = t.trim().toLowerCase();
+                const float v = s.getFloatValue();
+                return s.contains ("k") ? v * 1000.0f : v;
+            });
+        const auto res = juce::AudioParameterFloatAttributes().withLabel ("dB")
+            .withStringFromValueFunction ([] (float v, int) { return (v > 0.05f ? "+" : "") + juce::String (v, 1); });
+
+        juce::NormalisableRange<float> lcRange (20.0f, 1000.0f, 0.0f, 1.0f); lcRange.setSkewForCentre (140.0f);
+        juce::NormalisableRange<float> hcRange (1000.0f, 20000.0f, 0.0f, 1.0f); hcRange.setSkewForCentre (4500.0f);
+        juce::NormalisableRange<float> resRange (-12.0f, 12.0f, 0.1f);
+
+        p.push_back (std::make_unique<juce::AudioParameterBool>  (juce::ParameterID { "lcOn", 1 }, "Low Cut", false));
+        p.push_back (std::make_unique<juce::AudioParameterFloat> (juce::ParameterID { "lcFreq", 1 }, "Low Cut freq", lcRange, 100.0f, hz));
+        p.push_back (std::make_unique<juce::AudioParameterFloat> (juce::ParameterID { "lcRes", 1 }, "Low Cut curve", resRange, 0.0f, res));
+        p.push_back (std::make_unique<juce::AudioParameterBool>  (juce::ParameterID { "hcOn", 1 }, "High Cut", false));
+        p.push_back (std::make_unique<juce::AudioParameterFloat> (juce::ParameterID { "hcFreq", 1 }, "High Cut freq", hcRange, 10000.0f, hz));
+        p.push_back (std::make_unique<juce::AudioParameterFloat> (juce::ParameterID { "hcRes", 1 }, "High Cut curve", resRange, 0.0f, res));
+    }
     p.push_back (std::make_unique<juce::AudioParameterChoice> (juce::ParameterID { "mode", 1 }, "Mode",
                     juce::StringArray { "Live", "Quality" }, 0));
     p.push_back (std::make_unique<juce::AudioParameterBool> (juce::ParameterID { "hold", 1 }, "Hold notches", false));
@@ -50,6 +75,12 @@ DeLarsenProcessor::DeLarsenProcessor()
     pSens     = apvts.getRawParameterValue ("sensitivity");
     pWidth    = apvts.getRawParameterValue ("width");
     pClean    = apvts.getRawParameterValue ("clean");
+    pLcOn   = apvts.getRawParameterValue ("lcOn");
+    pLcFreq = apvts.getRawParameterValue ("lcFreq");
+    pLcRes  = apvts.getRawParameterValue ("lcRes");
+    pHcOn   = apvts.getRawParameterValue ("hcOn");
+    pHcFreq = apvts.getRawParameterValue ("hcFreq");
+    pHcRes  = apvts.getRawParameterValue ("hcRes");
     pDerev    = apvts.getRawParameterValue ("dereverb");
     pOutput   = apvts.getRawParameterValue ("output");
     pMode     = apvts.getRawParameterValue ("mode");
@@ -100,6 +131,13 @@ void DeLarsenProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
     const int ch = juce::jmax (1, getTotalNumOutputChannels());
     feedback.prepare (sampleRate, ch);
+    {
+        dl::CutSettings cs;
+        cs.lcOn = pLcOn->load() > 0.5f; cs.lcFreq = pLcFreq->load(); cs.lcRes = pLcRes->load();
+        cs.hcOn = pHcOn->load() > 0.5f; cs.hcFreq = pHcFreq->load(); cs.hcRes = pHcRes->load();
+        cutFilters.setSettings (cs);
+        cutFilters.prepare (sampleRate, ch);
+    }
     liveCleaner.prepare (sampleRate, samplesPerBlock, ch);
     spectralCleaner.prepare (sampleRate, ch);
 
@@ -148,6 +186,15 @@ void DeLarsenProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
     const float clean = bypass ? 0.0f : pClean->load() * 0.01f;
     const float derev = bypass ? 0.0f : pDerev->load() * 0.01f;
 
+    if (! bypass)
+    {
+        dl::CutSettings cs;
+        cs.lcOn = pLcOn->load() > 0.5f; cs.lcFreq = pLcFreq->load(); cs.lcRes = pLcRes->load();
+        cs.hcOn = pHcOn->load() > 0.5f; cs.hcFreq = pHcFreq->load(); cs.hcRes = pHcRes->load();
+        cutFilters.setSettings (cs);
+        cutFilters.process (buffer);
+    }
+
     feedback.setParameters (fb, pSens->load() * 0.01f, pHold->load() > 0.5f, pWidth->load());
     feedback.process (buffer, ! bypass);
 
@@ -193,6 +240,29 @@ void DeLarsenProcessor::setStateInformation (const void* data, int sizeInBytes)
             apvts.replaceState (tree);
         }
     }
+}
+
+void DeLarsenProcessor::loadFactoryPreset (int index)
+{
+    if (! juce::isPositiveAndBelow (index, (int) dl::presets::factory().size())) return;
+    dl::presets::applyFactory (apvts, index);
+    feedback.requestReset();
+    apvts.state.setProperty ("presetName", "factory:" + juce::String (index), nullptr);
+}
+
+bool DeLarsenProcessor::loadPresetFile (const juce::File& f)
+{
+    if (! dl::presets::load (apvts, f)) return false;
+    feedback.requestReset();
+    apvts.state.setProperty ("presetName", f.getFileNameWithoutExtension(), nullptr);
+    return true;
+}
+
+bool DeLarsenProcessor::savePresetFile (const juce::File& f)
+{
+    if (! dl::presets::save (apvts, f)) return false;
+    apvts.state.setProperty ("presetName", f.getFileNameWithoutExtension(), nullptr);
+    return true;
 }
 
 juce::AudioProcessorEditor* DeLarsenProcessor::createEditor()

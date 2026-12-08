@@ -3,6 +3,7 @@
 #include "DSP/FeedbackSuppressor.h"
 #include "DSP/LiveCleaner.h"
 #include "DSP/SpectralCleaner.h"
+#include "DSP/CutFilters.h"
 #include "Lang.h"
 
 class DeLarsenProcessor : public juce::AudioProcessor
@@ -46,6 +47,13 @@ public:
     dl::FeedbackSuppressor feedback;
     dl::LiveCleaner        liveCleaner;
     dl::SpectralCleaner    spectralCleaner;
+    dl::CutFilters         cutFilters;
+
+    // ---- presets (message thread)
+    void   loadFactoryPreset (int index);
+    bool   loadPresetFile (const juce::File& f);
+    bool   savePresetFile (const juce::File& f);
+    juce::String getPresetName() const { return apvts.state.getProperty ("presetName", "").toString(); }
     std::atomic<float> inLevelDb  { -100.0f };
     std::atomic<float> outLevelDb { -100.0f };
     std::atomic<int>   currentMode { 0 };
@@ -58,6 +66,8 @@ private:
     std::atomic<float>* pFeedback = nullptr;
     std::atomic<float>* pSens     = nullptr;
     std::atomic<float>* pWidth    = nullptr;
+    std::atomic<float>* pLcOn = nullptr, *pLcFreq = nullptr, *pLcRes = nullptr;
+    std::atomic<float>* pHcOn = nullptr, *pHcFreq = nullptr, *pHcRes = nullptr;
     std::atomic<float>* pClean    = nullptr;
     std::atomic<float>* pDerev    = nullptr;
     std::atomic<float>* pOutput   = nullptr;

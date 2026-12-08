@@ -40,6 +40,24 @@ private:
     juce::AudioProcessorValueTreeState::SliderAttachment att;
 };
 
+/** Numeric field bound to a parameter: click to type a value, mouse wheel to nudge. */
+class NumberField : public juce::Label
+{
+public:
+    NumberField (juce::RangedAudioParameter& p, juce::Colour accent, juce::String prefix = {});
+    void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
+    void setDimmed (bool d) { setAlpha (d ? 0.45f : 1.0f); }
+protected:
+    void textWasEdited() override;
+    void editorShown (juce::TextEditor*) override;
+private:
+    void refresh (float v);
+    juce::RangedAudioParameter& param;
+    juce::String prefix;
+    float value = 0.0f;
+    juce::ParameterAttachment att;
+};
+
 class SpectrumView : public juce::Component
 {
 public:
@@ -60,6 +78,14 @@ private:
     DeLarsenProcessor& proc;
     int hoverIndex = -1, dragIndex = -1;
     float dragFreq = 0.0f;
+
+    // Low Cut (0) / High Cut (1) handles
+    int  ballAt (juce::Point<float> p) const;
+    juce::Point<float> ballPos (int which) const;
+    bool cutOn (int which) const;
+    float pxPerDb() const { return (float) getHeight() * 0.38f / 12.0f; }
+    void setParam (const juce::String& id, float v);
+    int hoverBall = -1, dragBall = -1;
 };
 
 class Meter : public juce::Component
@@ -97,6 +123,19 @@ private:
     juce::ToggleButton bypassButton, holdButton;
     juce::TextButton resetButton, liveButton, qualityButton;
     juce::Label statusLabel, latencyLabel;
+
+    void refreshPresetList();
+    void importPreset();
+    void savePreset();
+
+    juce::ToggleButton lcButton, hcButton;
+    std::unique_ptr<dl::ui::NumberField> lcFreqField, lcResField, hcFreqField, hcResField;
+    juce::ComboBox presetBox;
+    juce::TextButton importButton, saveButton;
+    juce::Array<juce::File> userPresetFiles;
+    std::unique_ptr<juce::FileChooser> chooser;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> lcAtt, hcAtt;
+    juce::String shownPreset;
 
     dl::ui::Knob feedbackKnob, sensKnob, widthKnob, cleanKnob, dereverbKnob, outputKnob;
     dl::ui::SpectrumView spectrum;

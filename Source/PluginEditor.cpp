@@ -1,4 +1,5 @@
 #include "PluginEditor.h"
+#include "Presets.h"
 
 using namespace dl::ui;
 namespace L = dl::lang;
@@ -130,6 +131,91 @@ void Knob::resized()
 }
 
 //==============================================================================
+NumberField::NumberField (juce::RangedAudioParameter& p, juce::Colour accent, juce::String pre)
+    : param (p), prefix (std::move (pre)),
+      att (p, [this] (float v) { refresh (v); }, nullptr)
+{
+    setEditable (true, true, false);
+    setJustificationType (juce::Justification::centred);
+    setFont (juce::FontOptions (12.5f, juce::Font::bold));
+    setColour (juce::Label::backgroundColourId, colours::panel);
+    setColour (juce::Label::outlineColourId, accent.withAlpha (0.55f));
+    setColour (juce::Label::textColourId, colours::text);
+    setColour (juce::Label::backgroundWhenEditingColourId, colours::bg);
+    setColour (juce::Label::textWhenEditingColourId, colours::text);
+    setColour (juce::Label::outlineWhenEditingColourId, accent);
+    setColour (juce::TextEditor::highlightColourId, accent.withAlpha (0.4f));
+    att.sendInitialUpdate();
+}
+
+void NumberField::refresh (float v)
+{
+    value = v;
+    setText (prefix + param.getText (param.convertTo0to1 (v), 16), juce::dontSendNotification);
+}
+
+void NumberField::editorShown (juce::TextEditor* ed)
+{
+    // edit the bare number (without prefix / units)
+    const auto& range = param.getNormalisableRange();
+    const bool isHz = range.end > 100.0f;
+    ed->setText (isHz ? juce::String (juce::roundToInt (value)) : juce::String (value, 1), false);
+    ed->selectAll();
+}
+
+void NumberField::textWasEdited()
+{
+    auto t = getText().trim().replace (",", ".");
+    if (t.startsWithIgnoreCase (prefix.trim())) t = t.substring (prefix.trim().length()).trim();
+    if (t.isNotEmpty() && (t.containsAnyOf ("0123456789")))
+    {
+        const auto& range = param.getNormalisableRange();
+        const float v = range.snapToLegalValue (param.convertFrom0to1 (param.getValueForText (t)));
+        att.setValueAsCompleteGesture (v);
+    }
+    refresh (param.convertFrom0to1 (param.getValue()));
+}
+
+void NumberField::mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails& w)
+{
+    const float dir = (w.deltaY != 0.0f ? w.deltaY : w.deltaX) > 0 ? 1.0f : -1.0f;
+    const auto& range = param.getNormalisableRange();
+    float v = value;
+    if (range.end > 100.0f) v *= std::pow (1.03f, dir);   // frequency: ~1/24 oct steps
+    else                    v += 0.5f * dir;              // curve: 0.5 dB steps
+    att.setValueAsCompleteGesture (juce::jlimit (range.start, range.end, v));
+}
+
+//==============================================================================
+static const juce::Colour lcColour { 0xff4da3ff };
+static const juce::Colour hcColour { 0xffff5fa2 };
+
+bool SpectrumView::cutOn (int which) const
+{
+    return proc.apvts.getRawParameterValue (which == 0 ? "lcOn" : "hcOn")->load() > 0.5f;
+}
+
+juce::Point<float> SpectrumView::ballPos (int which) const
+{
+    const float f = proc.apvts.getRawParameterValue (which == 0 ? "lcFreq" : "hcFreq")->load();
+    const float r = proc.apvts.getRawParameterValue (which == 0 ? "lcRes"  : "hcRes")->load();
+    return { xForFreq (f), (float) getHeight() * 0.5f - r * pxPerDb() };
+}
+
+int SpectrumView::ballAt (juce::Point<float> p) const
+{
+    for (int w = 1; w >= 0; --w)
+        if (cutOn (w) && ballPos (w).getDistanceFrom (p) < 14.0f)
+            return w;
+    return -1;
+}
+
+void SpectrumView::setParam (const juce::String& id, float v)
+{
+    if (auto* prm = proc.apvts.getParameter (id))
+        prm->setValueNotifyingHost (prm->convertTo0to1 (v));
+}
+
 float SpectrumView::xForFreq (float f) const
 {
     return (float) getWidth() * std::log (f / 20.0f) / std::log (1000.0f);
@@ -156,6 +242,9 @@ int SpectrumView::notchAt (float x) const
 
 void SpectrumView::mouseMove (const juce::MouseEvent& e)
 {
+    const int b = ballAt (e.position);
+    if (b != hoverBall) { hoverBall = b; repaint(); }
+    if (b >= 0) { setMouseCursor (juce::MouseCursor::UpDownLeftRightResizeCursor); return; }
     const int i = notchAt ((float) e.x);
     if (i != hoverIndex) { hoverIndex = i; repaint(); }
     setMouseCursor (i >= 0 ? juce::MouseCursor::LeftRightResizeCursor : juce::MouseCursor::NormalCursor);
@@ -163,17 +252,37 @@ void SpectrumView::mouseMove (const juce::MouseEvent& e)
 
 void SpectrumView::mouseExit (const juce::MouseEvent&)
 {
-    if (dragIndex < 0) { hoverIndex = -1; repaint(); }
+    if (dragIndex < 0 && dragBall < 0) { hoverIndex = -1; hoverBall = -1; repaint(); }
 }
 
 void SpectrumView::mouseDown (const juce::MouseEvent& e)
 {
+    dragBall = ballAt (e.position);
+    if (dragBall >= 0)
+    {
+        for (auto id : { dragBall == 0 ? "lcFreq" : "hcFreq", dragBall == 0 ? "lcRes" : "hcRes" })
+            if (auto* prm = proc.apvts.getParameter (id)) prm->beginChangeGesture();
+        return;
+    }
     dragIndex = notchAt ((float) e.x);
     if (dragIndex >= 0) dragFreq = proc.feedback.notchFreq[(size_t) dragIndex].load();
 }
 
 void SpectrumView::mouseDrag (const juce::MouseEvent& e)
 {
+    if (dragBall >= 0)
+    {
+        const bool lc = dragBall == 0;
+        const float f = lc ? juce::jlimit (20.0f, 1000.0f, freqForX ((float) e.x))
+                           : juce::jlimit (1000.0f, 20000.0f, freqForX ((float) e.x));
+        float res = ((float) getHeight() * 0.5f - (float) e.y) / pxPerDb();
+        res = juce::jlimit (-12.0f, 12.0f, std::round (res * 10.0f) / 10.0f);
+        if (std::abs (res) < 0.4f) res = 0.0f;   // small snap to the initial position
+        setParam (lc ? "lcFreq" : "hcFreq", f);
+        setParam (lc ? "lcRes"  : "hcRes",  res);
+        repaint();
+        return;
+    }
     if (dragIndex < 0) return;
     dragFreq = juce::jlimit (25.0f, 18000.0f, freqForX ((float) e.x));
     proc.feedback.requestMove (dragIndex, dragFreq);
@@ -182,11 +291,28 @@ void SpectrumView::mouseDrag (const juce::MouseEvent& e)
 
 void SpectrumView::mouseUp (const juce::MouseEvent&)
 {
+    if (dragBall >= 0)
+        for (auto id : { dragBall == 0 ? "lcFreq" : "hcFreq", dragBall == 0 ? "lcRes" : "hcRes" })
+            if (auto* prm = proc.apvts.getParameter (id)) prm->endChangeGesture();
+    dragBall = -1;
     dragIndex = -1;
 }
 
 void SpectrumView::mouseDoubleClick (const juce::MouseEvent& e)
 {
+    const int b = ballAt (e.position);
+    if (b >= 0)   // reset that cut to its initial position
+    {
+        for (auto id : { b == 0 ? "lcFreq" : "hcFreq", b == 0 ? "lcRes" : "hcRes" })
+            if (auto* prm = proc.apvts.getParameter (id))
+            {
+                prm->beginChangeGesture();
+                prm->setValueNotifyingHost (prm->getDefaultValue());
+                prm->endChangeGesture();
+            }
+        repaint();
+        return;
+    }
     const int i = notchAt ((float) e.x);
     if (i >= 0)
     {
@@ -273,6 +399,57 @@ void SpectrumView::paint (juce::Graphics& g)
         juce::String txt = f >= 1000.0f ? juce::String (f / 1000.0f, 2) + "k" : juce::String ((int) std::round (f));
         if (hot) txt << "  " << juce::String (depth, 1) << " dB";
         g.drawText (txt, (int) x - 60, (int) y1 + 8, 120, 14, juce::Justification::centred);
+    }
+
+    // ---- Low Cut / High Cut: centre line, response curve and handles
+    if (cutOn (0) || cutOn (1))
+    {
+        const float midY = (float) getHeight() * 0.5f;
+        g.setColour (colours::text.withAlpha (0.25f));
+        g.drawHorizontalLine ((int) midY, 4.0f, r.getRight() - 4.0f);
+
+        const double fs = proc.getSampleRate() > 0.0 ? proc.getSampleRate() : 48000.0;
+        auto& a = proc.apvts;
+        const auto lc = dl::makeCut (true,  fs, a.getRawParameterValue ("lcFreq")->load(), dl::qFromResDb (a.getRawParameterValue ("lcRes")->load()));
+        const auto hc = dl::makeCut (false, fs, a.getRawParameterValue ("hcFreq")->load(), dl::qFromResDb (a.getRawParameterValue ("hcRes")->load()));
+        juce::Path curve;
+        for (int px = 0; px <= getWidth(); px += 2)
+        {
+            const double f = std::min ((double) freqForX ((float) px), fs * 0.49);
+            float db = 0.0f;
+            if (cutOn (0)) db += dl::magnitudeDb (lc, fs, f);
+            if (cutOn (1)) db += dl::magnitudeDb (hc, fs, f);
+            const float y = juce::jlimit (2.0f, (float) getHeight() - 2.0f, midY - db * pxPerDb());
+            if (px == 0) curve.startNewSubPath ((float) px, y); else curve.lineTo ((float) px, y);
+        }
+        g.setColour (colours::text.withAlpha (0.85f));
+        g.strokePath (curve, juce::PathStrokeType (2.0f));
+
+        for (int w = 0; w < 2; ++w)
+        {
+            if (! cutOn (w)) continue;
+            const auto c   = w == 0 ? lcColour : hcColour;
+            const auto pos = ballPos (w);
+            const bool hot = (w == hoverBall || w == dragBall);
+            const float rad = hot ? 13.0f : 11.0f;
+            g.setColour (c.withAlpha (0.25f));
+            g.fillEllipse (pos.x - rad - 4.0f, pos.y - rad - 4.0f, (rad + 4.0f) * 2.0f, (rad + 4.0f) * 2.0f);
+            g.setColour (c);
+            g.fillEllipse (pos.x - rad, pos.y - rad, rad * 2.0f, rad * 2.0f);
+            g.setColour (colours::bg);
+            g.setFont (juce::FontOptions (11.0f, juce::Font::bold));
+            g.drawText (w == 0 ? "LC" : "HC", juce::Rectangle<float> (pos.x - rad, pos.y - rad, rad * 2.0f, rad * 2.0f),
+                        juce::Justification::centred);
+            if (hot)
+            {
+                auto* fp = a.getParameter (w == 0 ? "lcFreq" : "hcFreq");
+                auto* rp = a.getParameter (w == 0 ? "lcRes"  : "hcRes");
+                const auto txt = fp->getCurrentValueAsText() + "  ·  Q " + rp->getCurrentValueAsText() + " dB";
+                g.setColour (c);
+                g.setFont (juce::FontOptions (12.0f, juce::Font::bold));
+                g.drawText (txt, juce::Rectangle<float> (pos.x - 90.0f, pos.y - rad - 22.0f, 180.0f, 16.0f), juce::Justification::centred);
+            }
+        }
     }
 
     g.setColour (colours::dim.withAlpha (0.8f));
@@ -415,10 +592,43 @@ DeLarsenEditor::DeLarsenEditor (DeLarsenProcessor& p)
     latencyLabel.setJustificationType (juce::Justification::centredRight);
     addAndMakeVisible (latencyLabel);
 
+    // ---- Low Cut / High Cut controls
+    auto& ap = proc.apvts;
+    lcButton.setButtonText ("Low Cut");
+    hcButton.setButtonText ("High Cut");
+    lcButton.setColour (juce::ToggleButton::tickColourId, lcColour);
+    hcButton.setColour (juce::ToggleButton::tickColourId, hcColour);
+    lcAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (ap, "lcOn", lcButton);
+    hcAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (ap, "hcOn", hcButton);
+    lcFreqField = std::make_unique<NumberField> (*ap.getParameter ("lcFreq"), lcColour);
+    lcResField  = std::make_unique<NumberField> (*ap.getParameter ("lcRes"),  lcColour, "Q ");
+    hcFreqField = std::make_unique<NumberField> (*ap.getParameter ("hcFreq"), hcColour);
+    hcResField  = std::make_unique<NumberField> (*ap.getParameter ("hcRes"),  hcColour, "Q ");
+    for (juce::Component* c : { (juce::Component*) &lcButton, (juce::Component*) &hcButton,
+                                (juce::Component*) lcFreqField.get(), (juce::Component*) lcResField.get(),
+                                (juce::Component*) hcFreqField.get(), (juce::Component*) hcResField.get() })
+        addAndMakeVisible (c);
+
+    // ---- presets
+    presetBox.onChange = [this]
+    {
+        const int id = presetBox.getSelectedId();
+        if (id <= 0) return;
+        if (id < 100) proc.loadFactoryPreset (id - 1);
+        else if (juce::isPositiveAndBelow (id - 100, userPresetFiles.size()))
+            proc.loadPresetFile (userPresetFiles[id - 100]);
+        shownPreset = proc.getPresetName();
+    };
+    importButton.onClick = [this] { importPreset(); };
+    saveButton.onClick   = [this] { savePreset(); };
+    addAndMakeVisible (presetBox);
+    addAndMakeVisible (importButton);
+    addAndMakeVisible (saveButton);
+
     applyLanguage();
     setResizable (true, true);
-    setResizeLimits (860, 520, 1700, 1050);
-    setSize (980, 580);
+    setResizeLimits (960, 560, 1800, 1100);
+    setSize (1040, 620);
     startTimerHz (30);
 }
 
@@ -460,11 +670,97 @@ void DeLarsenEditor::applyLanguage()
     qualityButton.setTooltip (L::tr (l, "tipQuality"));
     spectrum.notchesLabel = L::tr (l, "notches");
     spectrum.hintText = L::tr (l, "hint");
+    lcButton.setTooltip (L::tr (l, "tipLc"));
+    hcButton.setTooltip (L::tr (l, "tipHc"));
+    lcFreqField->setTooltip (L::tr (l, "tipFreq"));
+    hcFreqField->setTooltip (L::tr (l, "tipFreq"));
+    lcResField->setTooltip (L::tr (l, "tipQ"));
+    hcResField->setTooltip (L::tr (l, "tipQ"));
+    importButton.setButtonText (L::tr (l, "import"));
+    saveButton.setButtonText (L::tr (l, "save"));
+    presetBox.setTooltip (L::tr (l, "tipPresets"));
+    presetBox.setTextWhenNothingSelected (L::tr (l, "choosePreset"));
+    refreshPresetList();
     inMeter.caption  = L::tr (l, "in");
     grMeter.caption  = L::tr (l, "gr");
     outMeter.caption = L::tr (l, "out");
     lastEventCounter = -1;   // refresh status text
     repaint();
+}
+
+void DeLarsenEditor::refreshPresetList()
+{
+    const int l = proc.getLanguage();
+    presetBox.clear (juce::dontSendNotification);
+    presetBox.addSectionHeading (L::tr (l, "factory"));
+    for (int i = 0; i < (int) dl::presets::factory().size(); ++i)
+        presetBox.addItem (dl::presets::factoryName (i, l), i + 1);
+
+    userPresetFiles = dl::presets::userFiles();
+    if (! userPresetFiles.isEmpty())
+    {
+        presetBox.addSeparator();
+        presetBox.addSectionHeading (L::tr (l, "userPresets"));
+        for (int i = 0; i < userPresetFiles.size(); ++i)
+            presetBox.addItem (userPresetFiles[i].getFileNameWithoutExtension(), 100 + i);
+    }
+
+    shownPreset = proc.getPresetName();
+    if (shownPreset.startsWith ("factory:"))
+        presetBox.setSelectedId (shownPreset.fromFirstOccurrenceOf (":", false, false).getIntValue() + 1, juce::dontSendNotification);
+    else
+        for (int i = 0; i < userPresetFiles.size(); ++i)
+            if (userPresetFiles[i].getFileNameWithoutExtension() == shownPreset)
+                presetBox.setSelectedId (100 + i, juce::dontSendNotification);
+}
+
+void DeLarsenEditor::importPreset()
+{
+    const int l = proc.getLanguage();
+    chooser = std::make_unique<juce::FileChooser> (L::tr (l, "importTitle"),
+                                                   juce::File::getSpecialLocation (juce::File::userDocumentsDirectory),
+                                                   "*.dlpreset;*.xml");
+    chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+        [this, l] (const juce::FileChooser& fc)
+        {
+            const auto src = fc.getResult();
+            if (! src.existsAsFile()) return;
+            const auto dir = dl::presets::folder();
+            auto dest = dir.getChildFile (src.getFileNameWithoutExtension() + ".dlpreset");
+            if (src.getParentDirectory() != dir || src.getFileExtension() != ".dlpreset")
+            {
+                if (dest.existsAsFile() && dest != src) dest = dest.getNonexistentSibling();
+                src.copyFileTo (dest);
+            }
+            else dest = src;
+
+            if (! proc.loadPresetFile (dest))
+            {
+                if (dest != src) dest.deleteFile();
+                juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, "DeLarsen", L::tr (l, "invalidPreset"));
+            }
+            refreshPresetList();
+        });
+}
+
+void DeLarsenEditor::savePreset()
+{
+    const int l = proc.getLanguage();
+    juce::String name = proc.getPresetName();
+    if (name.isEmpty() || name.startsWith ("factory:")) name = "Preset";
+    chooser = std::make_unique<juce::FileChooser> (L::tr (l, "saveTitle"),
+                                                   dl::presets::folder().getChildFile (name + ".dlpreset"), "*.dlpreset");
+    chooser->launchAsync (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles
+                            | juce::FileBrowserComponent::warnAboutOverwriting,
+        [this, l] (const juce::FileChooser& fc)
+        {
+            auto f = fc.getResult();
+            if (f == juce::File()) return;
+            if (f.getFileExtension() != ".dlpreset") f = f.withFileExtension ("dlpreset");
+            if (! proc.savePresetFile (f))
+                juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, "DeLarsen", L::tr (l, "saveFailed"));
+            refreshPresetList();
+        });
 }
 
 void DeLarsenEditor::timerCallback()
@@ -502,6 +798,12 @@ void DeLarsenEditor::timerCallback()
         statusLabel.setColour (juce::Label::textColourId, colours::green);
         statusLabel.setText (L::tr (l, "listening"), juce::dontSendNotification);
     }
+
+    lcFreqField->setDimmed (! lcButton.getToggleState());
+    lcResField->setDimmed (! lcButton.getToggleState());
+    hcFreqField->setDimmed (! hcButton.getToggleState());
+    hcResField->setDimmed (! hcButton.getToggleState());
+    if (proc.getPresetName() != shownPreset) refreshPresetList();
 
     inMeter.set (proc.inLevelDb.load(), false);
     outMeter.set (proc.outLevelDb.load(), false);
@@ -546,7 +848,29 @@ void DeLarsenEditor::resized()
     languageBox.setBounds (header.removeFromRight (120));
     languageLabel.setBounds (header.removeFromRight (80));
 
-    r = r.reduced (20, 12);
+    r = r.reduced (20, 10);
+
+    // row above the graph: Low Cut | presets | High Cut
+    auto cutRow = r.removeFromTop (30);
+    r.removeFromTop (8);
+    lcButton.setBounds (cutRow.removeFromLeft (108));
+    cutRow.removeFromLeft (6);
+    lcFreqField->setBounds (cutRow.removeFromLeft (80).reduced (0, 2));
+    cutRow.removeFromLeft (6);
+    lcResField->setBounds (cutRow.removeFromLeft (90).reduced (0, 2));
+    hcResField->setBounds (cutRow.removeFromRight (90).reduced (0, 2));
+    cutRow.removeFromRight (6);
+    hcFreqField->setBounds (cutRow.removeFromRight (80).reduced (0, 2));
+    cutRow.removeFromRight (6);
+    hcButton.setBounds (cutRow.removeFromRight (108));
+    {
+        auto mid = cutRow.withSizeKeepingCentre (juce::jmin (cutRow.getWidth() - 20, 430), cutRow.getHeight());
+        saveButton.setBounds (mid.removeFromRight (86));
+        mid.removeFromRight (6);
+        importButton.setBounds (mid.removeFromRight (86));
+        mid.removeFromRight (6);
+        presetBox.setBounds (mid);
+    }
 
     auto knobs = r.removeFromBottom (170);
     r.removeFromBottom (8);

@@ -6,6 +6,7 @@
 #include "DSP/FeedbackSuppressor.h"
 #include "DSP/LiveCleaner.h"
 #include "DSP/SpectralCleaner.h"
+#include "DSP/CutFilters.h"
 #include <cstdio>
 #include <random>
 
@@ -186,6 +187,27 @@ static void transparency()
     }
 }
 
+static void cutFilters()
+{
+    // measure the processed response with sine bursts
+    auto measure = [] (dl::CutSettings cs, double f)
+    {
+        dl::CutFilters cf; cf.setSettings (cs); cf.prepare (FS, 1);
+        const int L = 48000;
+        juce::AudioBuffer<float> b (1, L);
+        for (int i = 0; i < L; ++i) b.setSample (0, i, (float) std::sin (juce::MathConstants<double>::twoPi * f * i / FS));
+        cf.process (b);
+        double e = 0; for (int i = L / 2; i < L; ++i) e += (double) b.getSample (0, i) * b.getSample (0, i);
+        return 10.0 * std::log10 (e / (L / 2) / 0.5);
+    };
+    dl::CutSettings lc; lc.lcOn = true; lc.lcFreq = 100;
+    dl::CutSettings hc; hc.hcOn = true; hc.hcFreq = 10000;
+    dl::CutSettings lcRes = lc; lcRes.lcRes = 6.0f;
+    std::printf ("  Low Cut 100 Hz, Q 0:   50 Hz %6.1f dB | 100 Hz %6.1f dB | 1 kHz %6.1f dB\n", measure (lc, 50), measure (lc, 100), measure (lc, 1000));
+    std::printf ("  Low Cut 100 Hz, Q +6:  100 Hz %6.1f dB (resonance)\n", measure (lcRes, 100));
+    std::printf ("  High Cut 10 kHz, Q 0:  1 kHz %6.1f dB | 10 kHz %6.1f dB | 20 kHz %6.1f dB\n", measure (hc, 1000), measure (hc, 10000), measure (hc, 20000));
+}
+
 int main()
 {
     std::printf ("\n== 1. Feedback loop (room modes at 410 / 1250 / 2730 Hz above unity gain)\n");
@@ -201,6 +223,8 @@ int main()
     falsePositives();
     std::printf ("\n== 3. Transparency\n");
     transparency();
+    std::printf ("\n== 4. Low Cut / High Cut\n");
+    cutFilters();
     std::printf ("\n");
     return 0;
 }

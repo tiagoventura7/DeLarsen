@@ -15,6 +15,8 @@ int main (int argc, char** argv)
         proc.setLanguage (lang);
         proc.setPlayConfigDetails (2, 2, 48000.0, 256);
         proc.prepareToPlay (48000.0, 256);
+        proc.loadFactoryPreset (2);   // "Palestra / conferência": Low Cut + High Cut on
+        if (auto* prm = proc.apvts.getParameter ("lcRes")) prm->setValueNotifyingHost (prm->convertTo0to1 (4.0f));
 
         // simple loop: voice-ish pulses + two room modes above unity gain
         juce::AudioBuffer<float> buf (2, 256);
@@ -49,8 +51,22 @@ int main (int argc, char** argv)
                 hist[(size_t) (n - 256 + i)] = 4.0f * std::tanh (buf.getSample (0, i) / 4.0f);
         }
 
+        if (lang == 0)   // preset round trip
+        {
+            auto tmp = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("roundtrip.dlpreset");
+            proc.savePresetFile (tmp);
+            const float before = proc.apvts.getRawParameterValue ("hcFreq")->load();
+            proc.loadFactoryPreset (0);
+            const float reset = proc.apvts.getRawParameterValue ("hcFreq")->load();
+            proc.loadPresetFile (tmp);
+            std::printf ("preset round trip: hcFreq %.0f -> default %.0f -> loaded %.0f, lcRes %.1f, name '%s'\n", before, reset,
+                         proc.apvts.getRawParameterValue ("hcFreq")->load(), proc.apvts.getRawParameterValue ("lcRes")->load(),
+                         proc.getPresetName().toRawUTF8());
+            proc.loadFactoryPreset (2);
+            if (auto* prm = proc.apvts.getParameter ("lcRes")) prm->setValueNotifyingHost (prm->convertTo0to1 (4.0f));
+        }
         std::unique_ptr<juce::AudioProcessorEditor> ed (proc.createEditorIfNeeded());
-        ed->setSize (980, 580);
+        ed->setSize (1040, 620);
         for (int k = 0; k < 6; ++k)
         {
             juce::MessageManager::getInstance()->runDispatchLoopUntil (40);

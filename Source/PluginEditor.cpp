@@ -355,7 +355,20 @@ void SpectrumView::paint (juce::Graphics& g)
         g.drawText (juce::String ((int) db), 6, (int) y - 14, 40, 13, juce::Justification::left);
     }
 
-    // spectrum
+    // input spectrum (unprocessed) behind the output spectrum
+    {
+        juce::Path in;
+        for (int i = 0; i < dl::kDisplayPoints; ++i)
+        {
+            const float x = (float) getWidth() * (float) i / (float) (dl::kDisplayPoints - 1);
+            const float y = yForDb (proc.feedback.displayIn[(size_t) i].load());
+            if (i == 0) in.startNewSubPath (x, y); else in.lineTo (x, y);
+        }
+        g.setColour (colours::text.withAlpha (0.38f));
+        g.strokePath (in, juce::PathStrokeType (1.2f));
+    }
+
+    // output spectrum (after notches)
     juce::Path line, fill;
     for (int i = 0; i < dl::kDisplayPoints; ++i)
     {
@@ -373,6 +386,8 @@ void SpectrumView::paint (juce::Graphics& g)
     g.strokePath (line, juce::PathStrokeType (1.4f));
 
     // notches (shaded band = area covered by the notch, see "Width")
+    struct NotchLabel { float x, y; juce::String text; juce::Colour colour; bool hot; };
+    std::vector<NotchLabel> labels;
     int count = 0;
     const float halfBw = std::pow (2.0f, proc.feedback.getWidthOctaves() * 0.5f);
     for (int i = 0; i < dl::kMaxNotches; ++i)
@@ -395,10 +410,43 @@ void SpectrumView::paint (juce::Graphics& g)
         juce::Path tri;
         tri.addTriangle (x - 5.0f, y1, x + 5.0f, y1, x, y1 + 7.0f);
         g.fillPath (tri);
-        g.setFont (juce::FontOptions (hot ? 12.5f : 10.5f, hot ? juce::Font::bold : juce::Font::plain));
         juce::String txt = f >= 1000.0f ? juce::String (f / 1000.0f, 2) + "k" : juce::String ((int) std::round (f));
         if (hot) txt << "  " << juce::String (depth, 1) << " dB";
-        g.drawText (txt, (int) x - 60, (int) y1 + 8, 120, 14, juce::Justification::centred);
+        labels.push_back ({ x, y1 + 8.0f, txt, col, hot });
+    }
+
+    // ---- notch labels: never on top of each other or of the counter box
+    const juce::String countText = notchesLabel + ": " + juce::String (count) + " / " + juce::String (dl::kMaxNotches);
+    const juce::Font countFont (juce::FontOptions (12.5f, juce::Font::bold));
+    const float countW = juce::GlyphArrangement::getStringWidth (countFont, countText) + 16.0f;
+    const juce::Rectangle<float> countBox (r.getRight() - 10.0f - countW, 7.0f, countW, 20.0f);
+
+    std::sort (labels.begin(), labels.end(), [] (const NotchLabel& a, const NotchLabel& b) { return a.x < b.x; });
+    std::vector<juce::Rectangle<float>> placed { countBox };
+    for (auto& lb : labels)
+    {
+        const juce::Font f (juce::FontOptions (lb.hot ? 12.5f : 10.5f, lb.hot ? juce::Font::bold : juce::Font::plain));
+        const float w = juce::GlyphArrangement::getStringWidth (f, lb.text) + 8.0f;
+        juce::Rectangle<float> box (lb.x - w * 0.5f, lb.y, w, 14.0f);
+        box = box.withX (juce::jlimit (r.getX() + 2.0f, r.getRight() - w - 2.0f, box.getX()));
+        for (int guard = 0; guard < 12; ++guard)
+        {
+            bool clash = false;
+            for (auto& p : placed) if (p.intersects (box)) { clash = true; break; }
+            if (! clash) break;
+            box.translate (0.0f, 15.0f);
+        }
+        placed.push_back (box);
+        if (box.getY() > lb.y + 1.0f)   // moved: thin leader line to its notch
+        {
+            g.setColour (lb.colour.withAlpha (0.45f));
+            g.drawLine (lb.x, lb.y - 1.0f, lb.x, box.getY(), 1.0f);
+        }
+        g.setColour (colours::bg.withAlpha (0.8f));
+        g.fillRoundedRectangle (box, 3.0f);
+        g.setColour (lb.colour);
+        g.setFont (f);
+        g.drawText (lb.text, box, juce::Justification::centred);
     }
 
     // ---- Low Cut / High Cut: centre line, response curve and handles
@@ -456,10 +504,40 @@ void SpectrumView::paint (juce::Graphics& g)
     g.setFont (juce::FontOptions (11.0f));
     g.drawText (hintText, getLocalBounds().reduced (12, 8).withTrimmedBottom (14), juce::Justification::bottomRight);
 
-    g.setColour (colours::text.withAlpha (0.85f));
-    g.setFont (juce::FontOptions (12.5f, juce::Font::bold));
-    g.drawText (notchesLabel + ": " + juce::String (count) + " / " + juce::String (dl::kMaxNotches),
-                getLocalBounds().reduced (12, 8), juce::Justification::topRight);
+    g.setColour (colours::bg.withAlpha (0.85f));
+    g.fillRoundedRectangle (countBox, 4.0f);
+    g.setColour (colours::text.withAlpha (0.9f));
+    g.setFont (countFont);
+    g.drawText (countText, countBox, juce::Justification::centred);
+
+    // legend: input / output
+    {
+        auto lg = juce::Rectangle<float> (46.0f, 9.0f, 300.0f, 14.0f);
+        g.setFont (juce::FontOptions (11.0f));
+        g.setColour (colours::text.withAlpha (0.45f));
+        g.fillRect (lg.getX(), lg.getCentreY() - 1.0f, 14.0f, 2.0f);
+        const float w1 = juce::GlyphArrangement::getStringWidth (juce::Font (juce::FontOptions (11.0f)), legendIn);
+        g.drawText (legendIn, lg.withTrimmedLeft (18.0f), juce::Justification::centredLeft);
+        const float x2 = lg.getX() + 18.0f + w1 + 14.0f;
+        g.setColour (colours::teal);
+        g.fillRect (x2, lg.getCentreY() - 1.0f, 14.0f, 2.0f);
+        g.drawText (legendOut, juce::Rectangle<float> (x2 + 18.0f, lg.getY(), 220.0f, lg.getHeight()), juce::Justification::centredLeft);
+    }
+
+    // routing warning
+    if (proc.feedback.routingWarning.load())
+    {
+        const float f = proc.feedback.routingFreq.load();
+        const juce::String fs = f >= 1000.0f ? juce::String (f / 1000.0f, 2) + " kHz" : juce::String ((int) std::round (f)) + " Hz";
+        auto box = r.withSizeKeepingCentre (juce::jmin (r.getWidth() - 40.0f, 620.0f), 50.0f).withY (r.getY() + 34.0f);
+        g.setColour (colours::red.withAlpha (0.92f));
+        g.fillRoundedRectangle (box, 6.0f);
+        g.setColour (juce::Colours::white);
+        g.setFont (juce::FontOptions (13.0f, juce::Font::bold));
+        g.drawText ("! " + routing1 + " (" + fs + ")", box.removeFromTop (25.0f).withTrimmedTop (4.0f).reduced (10.0f, 0.0f), juce::Justification::centred);
+        g.setFont (juce::FontOptions (11.5f));
+        g.drawFittedText (routing2, box.reduced (10.0f, 2.0f).toNearestInt(), juce::Justification::centredTop, 1);
+    }
 
     g.setColour (colours::panelEdge);
     g.drawRoundedRectangle (r.reduced (0.5f), 8.0f, 1.0f);
@@ -670,6 +748,10 @@ void DeLarsenEditor::applyLanguage()
     qualityButton.setTooltip (L::tr (l, "tipQuality"));
     spectrum.notchesLabel = L::tr (l, "notches");
     spectrum.hintText = L::tr (l, "hint");
+    spectrum.legendIn  = L::tr (l, "legendIn");
+    spectrum.legendOut = L::tr (l, "legendOut");
+    spectrum.routing1  = L::tr (l, "routing1");
+    spectrum.routing2  = L::tr (l, "routing2");
     lcButton.setTooltip (L::tr (l, "tipLc"));
     hcButton.setTooltip (L::tr (l, "tipHc"));
     lcFreqField->setTooltip (L::tr (l, "tipFreq"));

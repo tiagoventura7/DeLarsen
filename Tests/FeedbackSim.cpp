@@ -84,6 +84,7 @@ static void feedbackLoop (bool usePlugin, int mode, bool closeModes = false, flo
         }
         if (usePlugin)
         {
+            fb.captureInput (buf);
             fb.process (buf, true);
             if (! closeModes)   // close-modes test isolates the anti-feedback stage
             {
@@ -103,6 +104,7 @@ static void feedbackLoop (bool usePlugin, int mode, bool closeModes = false, flo
     std::printf ("  %-28s output RMS (15-20 s): %7.1f dBFS   dry speech: %6.1f dBFS   notches: %d\n",
                  usePlugin ? (mode == 0 ? "with DeLarsen (Live)" : "with DeLarsen (Quality)") : "without processing",
                  db (rms (out, a, b)), db (rms (dry, a, b)), fb.getActiveNotchCount());
+    if (usePlugin) std::printf ("      routing warning: %s (expected: no)\n", fb.routingWarning.load() ? "YES" : "no");
     if (usePlugin)
         for (int i = 0; i < dl::kMaxNotches; ++i)
             if (fb.notchFreq[(size_t) i].load() > 0)
@@ -187,6 +189,33 @@ static void transparency()
     }
 }
 
+// The howl comes from a loop that does NOT go through the processor (mic also
+// sent straight to the PA): the input keeps howling whatever we output.
+static void externalLoop (float speech)
+{
+    dl::FeedbackSuppressor fb; fb.prepare (FS, 1); fb.setParameters (1.0f, 0.5f, false, 1.0f / 3.0f);
+    SpeechSource src;
+    juce::AudioBuffer<float> buf (1, BS);
+    double firstWarn = -1;
+    for (int start = 0; start < (int) FS * 12; start += BS)
+    {
+        for (int i = 0; i < BS; ++i)
+        {
+            const double t = (start + i) / FS;
+            buf.setSample (0, i, src.next() * speech + 0.15f * (float) std::sin (juce::MathConstants<double>::twoPi * 4305.0 * t)
+                                                  + 0.10f * (float) std::sin (juce::MathConstants<double>::twoPi * 5100.0 * t));
+        }
+        fb.captureInput (buf);
+        fb.process (buf, true);
+        if (firstWarn < 0 && fb.routingWarning.load()) firstWarn = start / FS;
+    }
+    float deepest = 0.0f;
+    for (int k = 0; k < dl::kMaxNotches; ++k)
+        if (fb.notchFreq[(size_t) k].load() > 0) deepest = std::min (deepest, fb.notchDepth[(size_t) k].load());
+    std::printf ("  %-12s external howl 4305 + 5100 Hz: notches %d (deepest %.0f dB), routing warning after %.1f s (freq %.0f Hz)\n",
+                 speech > 0 ? "with voice," : "howl only,", fb.getActiveNotchCount(), deepest, firstWarn, fb.routingFreq.load());
+}
+
 static void cutFilters()
 {
     // measure the processed response with sine bursts
@@ -223,6 +252,9 @@ int main()
     falsePositives();
     std::printf ("\n== 3. Transparency\n");
     transparency();
+    std::printf ("\n== 5. Feedback loop outside DeLarsen (routing warning)\n");
+    externalLoop (0.3f);
+    externalLoop (0.0f);
     std::printf ("\n== 4. Low Cut / High Cut\n");
     cutFilters();
     std::printf ("\n");

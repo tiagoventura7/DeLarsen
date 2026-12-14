@@ -81,5 +81,39 @@ int main (int argc, char** argv)
         ed.reset();
         proc.editorBeingDeleted (nullptr);
     }
+    // routing warning scenario (Portuguese UI): the howl is not affected by the output
+    {
+        DeLarsenProcessor proc;
+        proc.setLanguage (0);
+        proc.setPlayConfigDetails (2, 2, 48000.0, 256);
+        proc.prepareToPlay (48000.0, 256);
+        if (auto* prm = proc.apvts.getParameter ("width")) prm->setValueNotifyingHost (prm->convertTo0to1 (1.0f / 3.0f));
+        juce::AudioBuffer<float> buf (2, 256);
+        juce::MidiBuffer midi;
+        long n = 0;
+        auto fill = [&]
+        {
+            for (int i = 0; i < 256; ++i, ++n)
+            {
+                const double t = n / 48000.0;
+                const float v = 0.12f * (float) std::sin (juce::MathConstants<double>::twoPi * 4305.0 * t)
+                              + 0.08f * (float) std::sin (juce::MathConstants<double>::twoPi * 5100.0 * t)
+                              + 0.01f * (float) std::sin (juce::MathConstants<double>::twoPi * 180.0 * t);
+                buf.setSample (0, i, v); buf.setSample (1, i, v);
+            }
+        };
+        for (int blk = 0; blk < 48000 * 8 / 256; ++blk) { fill(); proc.processBlock (buf, midi); }
+        std::unique_ptr<juce::AudioProcessorEditor> ed (proc.createEditorIfNeeded());
+        ed->setSize (1040, 620);
+        for (int k = 0; k < 6; ++k) { juce::MessageManager::getInstance()->runDispatchLoopUntil (40); fill(); proc.processBlock (buf, midi); }
+        auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, 1.0f);
+        auto f = outDir.getChildFile ("screenshot-routing-pt.png");
+        f.deleteFile();
+        juce::FileOutputStream os (f);
+        juce::PNGImageFormat().writeImageToStream (img, os);
+        std::printf ("saved %s\n", f.getFullPathName().toRawUTF8());
+        ed.reset();
+        proc.editorBeingDeleted (nullptr);
+    }
     return 0;
 }

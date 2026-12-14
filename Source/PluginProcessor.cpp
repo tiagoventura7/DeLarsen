@@ -180,6 +180,7 @@ void DeLarsenProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
     }
 
     const float in = peakDb (buffer, numCh);
+    feedback.captureInput (buffer);
     inLevelDb.store (std::max (in, inLevelDb.load() - 3.0f));
 
     const float fb    = pFeedback->load() * 0.01f;

@@ -69,7 +69,7 @@ public:
     void mouseDrag (const juce::MouseEvent&) override;
     void mouseUp (const juce::MouseEvent&) override;
     void mouseDoubleClick (const juce::MouseEvent&) override;
-    juce::String notchesLabel, hintText;
+    juce::String notchesLabel, hintText, legendIn, legendOut, routing1, routing2;
 private:
     float xForFreq (float f) const;
     float freqForX (float x) const;

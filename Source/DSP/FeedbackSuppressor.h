@@ -65,6 +65,7 @@ public:
     FeedbackSuppressor()
     {
         for (auto& d : display)    d.store (-120.0f);
+        for (auto& d : displayIn)  d.store (-120.0f);
         for (auto& f : notchFreq)  f.store (0.0f);
         for (auto& g : notchDepth) g.store (0.0f);
         for (auto& b : notchManual) b.store (false);
@@ -82,10 +83,16 @@ public:
         fft      = std::make_unique<juce::dsp::FFT> (fftOrder);
 
         ring.assign ((size_t) fftSize, 0.0f);
+        ringIn.assign ((size_t) fftSize, 0.0f);
+        magInDb.assign ((size_t) fftSize / 2 + 1, -200.0f);
+        ringInPos = 0;
+        warnTime = 0.0; clearTime = 0.0;
+        routingWarning.store (false);
         fftBuf.assign ((size_t) fftSize * 2, 0.0f);
         magDb.assign ((size_t) fftSize / 2 + 1, -200.0f);
         peaks.clear();
         peaks.reserve ((size_t) fftSize / 2);
+        medianBuf.reserve ((size_t) fftSize / 2 + 1);
         window.resize ((size_t) fftSize);
         for (int i = 0; i < fftSize; ++i)
             window[(size_t) i] = 0.5f * (1.0f - std::cos (juce::MathConstants<float>::twoPi * (float) i / (float) fftSize));
@@ -181,6 +188,23 @@ public:
         }
     }
 
+    /** Call with the unprocessed input before process(): used for the input
+        spectrum and to detect feedback that does not go through this processor. */
+    void captureInput (const juce::AudioBuffer<float>& buffer)
+    {
+        const int nc = juce::jmin (buffer.getNumChannels(), numCh);
+        if (nc <= 0 || ringIn.empty()) return;
+        const float inv = 1.0f / (float) nc;
+        for (int i = 0; i < buffer.getNumSamples(); ++i)
+        {
+            float m = 0.0f;
+            for (int ch = 0; ch < nc; ++ch) m += buffer.getReadPointer (ch)[i];
+            ringIn[(size_t) ringInPos] = m * inv;
+            ringInPos = (ringInPos + 1) & (fftSize - 1);
+        }
+        hasInput = true;
+    }
+
     int getActiveNotchCount() const noexcept
     {
         int c = 0;
@@ -189,7 +213,10 @@ public:
     }
 
     // ---- data published for the GUI (lock-free, read on the message thread)
-    std::array<std::atomic<float>, kDisplayPoints> display;   // dBFS, log-spaced 20 Hz..20 kHz
+    std::array<std::atomic<float>, kDisplayPoints> display;   // dBFS, log-spaced 20 Hz..20 kHz (after notches)
+    std::array<std::atomic<float>, kDisplayPoints> displayIn; // same, unprocessed input
+    std::atomic<bool>  routingWarning { false };              // feedback persists at the input but not at the output
+    std::atomic<float> routingFreq    { 0.0f };
     std::array<std::atomic<float>, kMaxNotches> notchFreq;    // 0 = unused
     std::array<std::atomic<float>, kMaxNotches> notchDepth;   // dB (negative)
     std::array<std::atomic<bool>,  kMaxNotches> notchManual;  // moved by the user
@@ -302,9 +329,21 @@ private:
         for (int k = 0; k <= N / 2; ++k)
             magDb[(size_t) k] = 20.0f * std::log10 (fftBuf[(size_t) k] * norm + 1.0e-9f);
 
-        publishDisplay();
+        if (hasInput)
+        {
+            for (int i = 0; i < N; ++i)
+                fftBuf[(size_t) i] = ringIn[(size_t) ((ringInPos + i) & (N - 1))] * window[(size_t) i];
+            std::fill (fftBuf.begin() + N, fftBuf.end(), 0.0f);
+            fft->performFrequencyOnlyForwardTransform (fftBuf.data(), true);
+            for (int k = 0; k <= N / 2; ++k)
+                magInDb[(size_t) k] = 20.0f * std::log10 (fftBuf[(size_t) k] * norm + 1.0e-9f);
+        }
+
+        publishDisplay (magDb, display);
+        if (hasInput) publishDisplay (magInDb, displayIn);
 
         const double dt = (double) hop / sr;
+        if (hasInput && filtersOn) checkRouting (dt);
         releaseNotches (dt);
 
         if (strength > 0.001f && filtersOn)
@@ -319,7 +358,51 @@ private:
         }
     }
 
-    void publishDisplay() noexcept
+    /** A notch (>= 6 dB deep) has cleaned the output at that frequency,
+        but the input keeps howling there: the acoustic loop is not going through
+        this processor (e.g. the microphone also reaches the PA directly). */
+    void checkRouting (double dt) noexcept
+    {
+        bool found = false; float freq = 0.0f, level = -200.0f;
+        for (auto& nt : notches)
+        {
+            if (! nt.active || nt.currentDb > -6.0f) continue;
+            const int k = juce::jlimit (12, fftSize / 2 - 12, (int) std::lround (nt.freq * fftSize / sr));
+            int kp = k;   // input peak near the notch
+            for (int j = k - 2; j <= k + 2; ++j) if (magInDb[(size_t) j] > magInDb[(size_t) kp]) kp = j;
+            const float in  = magInDb[(size_t) kp];
+            const float out = std::max ({ magDb[(size_t) kp - 1], magDb[(size_t) kp], magDb[(size_t) kp + 1] });
+            double nb = 0.0;
+            for (int d = 4; d <= 10; ++d)
+                nb += std::pow (10.0, magInDb[(size_t) (kp - d)] * 0.1) + std::pow (10.0, magInDb[(size_t) (kp + d)] * 0.1);
+            const float narrow = in - (float) (10.0 * std::log10 (nb / 14.0 + 1.0e-20));
+            if (in > -45.0f && narrow > 15.0f && in - out > 6.0f && in > level)
+            {
+                found = true; freq = (float) nt.freq; level = in;
+            }
+        }
+
+        if (found && warnTime > 0.0 && level < warnPeakDb - 6.0f)
+            found = false;            // the howl at the input is dying out: the loop goes through us
+
+        if (found)
+        {
+            if (warnTime == 0.0) warnPeakDb = level;
+            warnPeakDb = std::max (warnPeakDb, level);
+            warnTime += dt; clearTime = 0.0;
+        }
+        else
+        {
+            clearTime += dt;
+            if (clearTime > 1.0) warnTime = 0.0;
+        }
+
+        // a loop that goes through us dies out within ~1-2 s once notched
+        if (warnTime > 4.0) { routingWarning.store (true); routingFreq.store (freq); }
+        else if (clearTime > 2.0) routingWarning.store (false);
+    }
+
+    void publishDisplay (const std::vector<float>& mags, std::array<std::atomic<float>, kDisplayPoints>& out) noexcept
     {
         const float binHz = (float) sr / (float) fftSize;
         const int   maxK  = fftSize / 2;
@@ -330,9 +413,9 @@ private:
             int k0 = juce::jlimit (1, maxK, (int) std::floor (f0 / binHz));
             int k1 = juce::jlimit (1, maxK, (int) std::ceil  (f1 / binHz));
             float m = -200.0f;
-            for (int k = k0; k <= k1; ++k) m = std::max (m, magDb[(size_t) k]);
-            const float old = display[(size_t) p].load();
-            display[(size_t) p].store (std::max (m, old - 1.5f));
+            for (int k = k0; k <= k1; ++k) m = std::max (m, mags[(size_t) k]);
+            const float old = out[(size_t) p].load();
+            out[(size_t) p].store (std::max (m, old - 1.5f));
         }
     }
 
@@ -401,9 +484,21 @@ private:
         const int   mSlow    = std::max (mFast + 1, (int) std::lround (lerp (1.4f, 0.35f, s) / frameSec));
         const float growThr  = lerp (9.0f, 4.0f, s);
 
-        double sumP = 0.0;
-        for (int k = kMin; k <= kMax; ++k) sumP += std::pow (10.0, magDb[(size_t) k] * 0.1);
-        const float meanDb = (float) (10.0 * std::log10 (sumP / (double) (kMax - kMin + 1) + 1.0e-20));
+        // reference level: a plain mean is pulled up by the howl itself when the
+        // feedback dominates a quiet room, and then the howl stops qualifying, so it
+        // is capped by the mean of the spectrum without its strongest 5 % of bins
+        medianBuf.assign (magDb.begin() + kMin, magDb.begin() + kMax + 1);
+        auto cut = medianBuf.begin() + (std::ptrdiff_t) (medianBuf.size() * 95 / 100);
+        std::nth_element (medianBuf.begin(), cut, medianBuf.end());
+        double sumP = 0.0, sumAll = 0.0;
+        for (auto it = medianBuf.begin(); it != cut; ++it) sumP += std::pow (10.0, *it * 0.1);
+        sumAll = sumP;
+        for (auto it = cut; it != medianBuf.end(); ++it) sumAll += std::pow (10.0, *it * 0.1);
+        const float trimmedDb = (float) (10.0 * std::log10 (sumP / (double) std::max<std::ptrdiff_t> (1, cut - medianBuf.begin()) + 1.0e-20));
+        const float fullDb    = (float) (10.0 * std::log10 (sumAll / (double) medianBuf.size() + 1.0e-20));
+        // normally the plain mean decides; only when a howl dominates the spectrum
+        // (plain mean >> rest of the spectrum) does the trimmed mean take over
+        const float meanDb = std::min (fullDb, trimmedDb + 20.0f);
 
         peaks.clear();
         for (int k = kMin; k <= kMax; ++k)
@@ -557,8 +652,13 @@ private:
     double sr = 48000.0;
     int numCh = 2, fftOrder = 12, fftSize = 4096, hop = 512;
     std::unique_ptr<juce::dsp::FFT> fft;
-    std::vector<float> ring, fftBuf, window, magDb;
+    std::vector<float> ring, fftBuf, window, magDb, ringIn, magInDb;
+    int ringInPos = 0;
+    bool hasInput = false;
+    double warnTime = 0.0, clearTime = 0.0;
+    float warnPeakDb = -200.0f;
     std::vector<Peak> peaks;
+    std::vector<float> medianBuf;
     int ringPos = 0, hopCount = 0;
     double timeSec = 0.0;
 
